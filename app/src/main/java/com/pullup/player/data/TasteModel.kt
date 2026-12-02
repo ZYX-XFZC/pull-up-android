@@ -10,6 +10,17 @@ package com.pullup.player.data
  */
 object TasteModel {
 
+    /** 快捷方案只改变三项权重，不覆盖用户已经整理的标签与语种。 */
+    data class Preset(val key: String, val label: String, val weights: Map<String, Int>)
+
+    val PRESETS = listOf(
+        Preset("balanced", "均衡", mapOf("rhythm" to 50, "melody" to 50, "vocal" to 50)),
+        Preset("rhythm", "强节奏", mapOf("rhythm" to 85, "melody" to 35, "vocal" to 55)),
+        Preset("melody", "旋律优先", mapOf("rhythm" to 35, "melody" to 85, "vocal" to 55)),
+        Preset("instrumental", "偏器乐", mapOf("rhythm" to 45, "melody" to 70, "vocal" to 15)),
+        Preset("vocal", "偏人声", mapOf("rhythm" to 45, "melody" to 55, "vocal" to 85)),
+    )
+
     // ---- 关键词表（小写匹配） ------------------------------------------------
 
     val RHYTHM_KEYWORDS = listOf(

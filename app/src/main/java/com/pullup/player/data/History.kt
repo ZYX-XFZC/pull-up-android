@@ -54,9 +54,9 @@ class History(context: Context) {
     /** 指定时刻落一条（测试/补录入口）。 */
     fun recordAt(song: Track, unixSeconds: Long) {
         // 原版只收 id > 0 的歌（History.gd:36）——本地文件用负 id，不进历史。
-        if (song.id <= 0L) return
+        if (!song.hasRemoteIdentity) return
         // 先摘掉同 id 的旧记录 —— 移向队首，永不重复。
-        val next = _entries.value.filterNot { it.song.id == song.id }.toMutableList()
+        val next = _entries.value.filterNot { it.song.identity == song.identity }.toMutableList()
         next.add(0, HistoryEntry(song, unixSeconds))
         if (next.size > MAX_ENTRIES) {
             while (next.size > MAX_ENTRIES) next.removeAt(next.size - 1)

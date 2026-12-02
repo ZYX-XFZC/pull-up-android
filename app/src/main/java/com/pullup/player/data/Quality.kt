@@ -10,21 +10,13 @@ package com.pullup.player.data
  * 它按 `level` 下发，并在回包里用 `level` 字段**如实报告实际下发的档位** ——
  * 于是「切音质」这件事才第一次真的有东西可切。
  *
- * ## 实测结论（2026-10-12，id=1330348068 / 569213220 / 347230 三首交叉验证）
+ * ## 当前 API 探测口径（2026-11-28）
  *
- * | 请求的 level | 实际下发 | 说明 |
- * |---|---|---|
- * | `standard` | standard 128k mp3 | 正常 |
- * | `higher`   | higher 192k mp3   | 正常 |
- * | `exhigh`   | exhigh 320k mp3   | 正常 |
- * | `lossless` | **exhigh 320k mp3** | 服务端无 VIP 凭证，静默降级回 exhigh |
- * | `hires`    | **exhigh 320k mp3** | 同上 |
- * | `jyeffect` | **exhigh 320k mp3** | 同上 |
- * | `sky`      | **exhigh 320k mp3** | 同上 |
- * | `jymaster` | **exhigh 320k mp3** | 同上 |
- *
- * 所以前四档（standard / higher / exhigh）是真能拿到的，lossless 起全是画饼 ——
- * 界面上照用户要求把名字标出来，但必须显式标 **未实现**，不能假装能切。
+ * 实测 AWUP 的 `/song/url/v1` 对 `standard` / `higher` / `exhigh` 返回对应的实际档位；请求
+ * `lossless`、Hi-Res、空间音频和母带时都会降到 `exhigh`（约 320 kbps MP3）。MeTing 与网易云
+ * 官方 outer URL 只返回直链/重定向，没有音质字段；本轮 vkeys 对有效歌曲 ID 也未返回可用地址。
+ * 因此菜单只对自动/AWUP 开放已验证的三档，实际播放仍必须以回包的 `served` 字段为准。
+ * 这避免把请求参数误报成已经获取到的音质。
  *
  * [bitrate] 只作展示与容量估算用；真正的请求参数是 [key]。
  */
@@ -81,6 +73,28 @@ object Quality {
 
     fun byKey(key: String): Level = LEVELS.firstOrNull { it.key == key } ?: FALLBACK
 
+    /**
+     * 当前 API 已验证可以请求的音质。
+     *
+     * 只有前三档属于当前协议层允许请求的基础档位；无损、Hi-Res 和空间音频接口会
+     * 降级或直接拒绝，因此不应继续出现在可选列表。MeTing/官方只返回直链而不提供
+     * `level`，所以它们的菜单为空；播放页会明确提示当前 API 没有可验证音质。
+     */
+    fun availableLevels(providerKey: String = ApiProviders.AUTO): List<Level> =
+        when (providerKey) {
+            // AWUP 明确回报实际下发档位；自动模式优先走该接口。
+            ApiProviders.AWUP, ApiProviders.AUTO -> LEVELS.filter { it.implemented }
+            // 当前 vkeys 探测无可用回包；MeTing/官方只返回直链或重定向。
+            ApiProviders.VKEYS, ApiProviders.METING, ApiProviders.OFFICIAL -> emptyList()
+            else -> emptyList()
+        }
+
+    /** 用 live probe 的实际 served 集合替换静态能力表。 */
+    fun availableLevels(providerKey: String, verifiedKeys: Set<String>): List<Level> =
+        // 这里以 live probe 为准：如果某个 API 确实回报了 lossless/Hi-Res，
+        // 即使它不在静态 AWUP 表中，也应允许用户选择；未探测到的档位仍不会出现。
+        LEVELS.filter { it.key in verifiedKeys }
+
     fun indexOf(key: String): Int = LEVELS.indexOfFirst { it.key == key }.takeIf { it >= 0 } ?: DEFAULT_INDEX
 
     fun label(key: String): String = byKey(key).label
@@ -89,23 +103,33 @@ object Quality {
     fun servedLabel(served: String): String =
         if (served.isBlank()) "" else LEVELS.firstOrNull { it.key == served }?.label ?: served
 
-    /**
-     * vkeys 第三方接口需要的数字音质参数。
-     *
-     * vkeys 只区分三档：
-     * - 8 = 标准 128k
-     * - 12 = 较高 192k
-     * - 16 = 极高 320k
-     *
-     * lossless 及以上档位 vkeys 要么返回「业务运行异常」，要么静默降级，
-     * 所以**统一映射到 16**（320k），让 vkeys 尽力给最高能给的。
-     *
-     * 注意：这是 vkeys 专用的映射，与网易云官方的 level key 不是一个体系，
-     * 不要拿它去请求 `/song/url/v1`。
-     */
+    /** 所选档位是偏好；只有音源明确返回已知档位时，才能标成当前音质。 */
+    fun playbackLabel(
+        requested: String,
+        served: String,
+        hasTrack: Boolean,
+        local: Boolean,
+        loading: Boolean,
+    ): String {
+        val preferred = byKey(requested)
+        if (!hasTrack) return "所选音质：${preferred.label}"
+        if (local) return "当前音质：本地音频"
+        val actual = LEVELS.firstOrNull { it.key == served }
+            ?: return if (loading) "当前音质：确认中…" else "当前音质：音源未提供"
+        val downgraded = LEVELS.indexOf(actual) < LEVELS.indexOf(preferred)
+        return "当前音质：${actual.label}" + if (downgraded) "（所选${preferred.label}）" else ""
+    }
+
+    /** vkeys v2 的最大音质编号（官方点歌接口 quality 参数，1 到 9）。 */
     fun vkeysQuality(key: String): Int = when (key) {
-        STANDARD -> 8
-        HIGHER -> 12
-        else -> 16
+        STANDARD -> 2 // 标准 128k
+        HIGHER -> 3 // HQ 192k
+        EXHIGH -> 4 // HQ 320k
+        LOSSLESS -> 5 // SQ 无损
+        HIRES -> 6 // Hi-Res
+        JYEFFECT -> 7 // Spatial Audio
+        SKY -> 8 // Surround Audio
+        JYMASTER -> 9 // Master
+        else -> 4
     }
 }

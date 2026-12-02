@@ -2,6 +2,7 @@ package com.pullup.player.ui.screens
 
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -93,9 +97,7 @@ private const val FEEDBACK_MS = 1400L
  * 1. 主操作列表，副标题＝歌手名；
  * 2. 「加入黑名单」二级面板，副标题「加入黑名单 · 点一下屏蔽或取消」。
  *
- * ★ 用户 m00510 裁定：删掉「添加到歌单」那条 —— 「＋」本来就是给播放列表预留的，
- * 实装时被做成了「添加到歌单」，现在「＋」已改回「追加到播放队列末尾」（`AddToQueue.gd`），
- * 长按菜单里这一条连同它的二级歌单选择器一起移除。
+ * 「添加到歌单」是独立操作；歌曲行的「＋」仍然只追加到当前播放队列。
  *
  * 屏蔽的临时反馈写在副标题上，1.4 秒后自己收回去 —— 用代次守卫，
  * 过期那次不许覆盖新内容（原版 `_show_feedback` / `_restore_subtitle` 的 `_feedback_gen`）。
@@ -115,8 +117,9 @@ fun SongActionSheet(
     val favorites by app.favorites.songs.collectAsStateWithLifecycle()
     val blacklist by app.blacklist.entries.collectAsStateWithLifecycle()
 
-    /** 面板模式：0 = 主操作，1 = 黑名单。 */
-    var mode by remember { mutableIntStateOf(0) }
+    /** 面板模式：0 = 主操作，1 = 黑名单，2 = 添加到歌单。 */
+    var mode by remember(song.identity) { mutableIntStateOf(0) }
+    val pickerState = remember(song.identity) { PlaylistPickerState() }
     var feedback by remember { mutableStateOf("") }
     // 代次守卫：只有最后一次反馈的定时器才有权收回副标题。
     var feedbackGen by remember { mutableIntStateOf(0) }
@@ -135,10 +138,31 @@ fun SongActionSheet(
     val subtitle = when {
         feedback.isNotEmpty() -> feedback
         mode == 1 -> "加入黑名单 · 点一下屏蔽或取消"
+        mode == 2 -> "添加到歌单"
         else -> song.artist
     }
 
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    fun goBack(): Boolean = when {
+        mode == 2 && pickerState.backToList() -> true
+        mode != 0 -> {
+            mode = 0
+            true
+        }
+        else -> false
+    }
+
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target ->
+            // Outside taps and swipe-to-dismiss return from substeps without hiding the sheet.
+            if (target == SheetValue.Hidden && mode != 0) {
+                goBack()
+                false
+            } else true
+        },
+    )
+    val contentScroll = rememberScrollState()
+    LaunchedEffect(mode, pickerState.selectedId) { contentScroll.scrollTo(0) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -150,14 +174,19 @@ fun SongActionSheet(
             )
             .heightIn(min = SHEET_MIN_HEIGHT_DP.dp),
         sheetState = sheetState,
-        containerColor = c.surface,
+        containerColor = c.bg,
         scrimColor = c.scrim.copy(alpha = 0.42f),
         shape = pullShape(Dims.RADIUS),
         dragHandle = null,
+        // Material's default Back callback hides before onDismissRequest. Handle Back in this
+        // dialog's composition so a substep can return without exposing the screen underneath.
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
+        BackHandler { if (!goBack()) onDismiss() }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(contentScroll)
                 .padding(horizontal = MARGIN_H_DP.dp, vertical = MARGIN_V_DP.dp),
             verticalArrangement = Arrangement.spacedBy(BLOCK_GAP_DP.dp),
         ) {
@@ -181,6 +210,19 @@ fun SongActionSheet(
                 verticalArrangement = Arrangement.spacedBy(ROW_GAP_DP.dp),
             ) {
                 when (mode) {
+                    2 -> AddToPlaylistPicker(
+                        song = song,
+                        onBack = { goBack() },
+                        onAdded = { name ->
+                            shell.showToast("已添加到「$name」", accent = true)
+                            onDismiss()
+                        },
+                        onCreate = {
+                            onDismiss()
+                            shell.openEditorForSong(song)
+                        },
+                        pickerState = pickerState,
+                    )
                     1 -> {
                         val shown = blacklistOptions.size.coerceAtMost(MAX_BLACKLIST_OPTIONS)
                         blacklistOptions.take(shown).forEachIndexed { i: Int, option: BlacklistOption ->
@@ -209,7 +251,7 @@ fun SongActionSheet(
                             height = SUB_ROW_HEIGHT_DP,
                             index = shown + 1,
                             durationMs = Stagger.SUB_SHEET_DURATION_MS,
-                        ) { mode = 0 }
+                        ) { goBack() }
                         SheetRow(
                             label = "取消",
                             muted = true,
@@ -220,31 +262,32 @@ fun SongActionSheet(
                     }
 
                     else -> {
-                        val fav = favorites.any { it.id == song.id && song.id != 0L }
+                        val fav = favorites.any { it.identity == song.identity }
                         SheetRow(label = if (fav) "取消收藏" else "收藏", index = 0) {
                             app.favorites.toggle(song)
                             onDismiss()
                         }
+                        SheetRow(label = "添加到歌单", index = 1) { mode = 2 }
                         if (song.artistId > 0L || song.artist.isNotBlank()) {
-                            SheetRow(label = "查看歌手", index = 1) {
+                            SheetRow(label = "查看歌手", index = 2) {
                                 onDismiss()
                                 shell.openArtist(song)
                             }
                         }
-                        SheetRow(label = "下一首播放", index = 2) {
+                        SheetRow(label = "下一首播放", index = 3) {
                             app.playback.playAfterCurrent(song)
                             onDismiss()
                         }
                         // ★ 新增：分享
-                        SheetRow(label = "分享", index = 3) {
+                        SheetRow(label = "分享", index = 4) {
                             onDismiss()
                             shareSong(context, song)
                         }
-                        SheetRow(label = "加入黑名单", index = 4) {
+                        SheetRow(label = "加入黑名单", index = 5) {
                             feedback = ""
                             mode = 1
                         }
-                        SheetRow(label = "取消", muted = true, index = 5) { onDismiss() }
+                        SheetRow(label = "取消", muted = true, index = 6) { onDismiss() }
                     }
                 }
             }
@@ -265,8 +308,10 @@ fun SongActionSheet(
  */
 private fun shareSong(context: Context, song: Track) {
     val header = "${song.name} - ${song.artist}"
-    val text = if (song.local || song.id <= 0L) {
+    val text = if (song.local || !song.hasRemoteIdentity) {
         header
+    } else if (song.platform == com.pullup.player.data.MusicPlatforms.QQ) {
+        "$header\nhttps://y.qq.com/n/ryqq/songDetail/${song.remoteId}"
     } else {
         "$header\nhttps://music.163.com/song?id=${song.id}"
     }
@@ -307,10 +352,15 @@ private fun SheetRow(
     val c = PullTheme.colors
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val themeState = PullTheme.state
 
     // 错峰入场：一次性 play 一条「从 0 到 1」的动画，progress 同时驱动 alpha 与 scale。
     val enter = remember { Animatable(0f) }
-    LaunchedEffect(index, durationMs) {
+    LaunchedEffect(index, durationMs, themeState.reduceMotion, themeState.motionScale) {
+        if (themeState.reduceMotion) {
+            enter.snapTo(1f)
+            return@LaunchedEffect
+        }
         val delay = Stagger.delayFor(index, Stagger.SHEET_STEP_MS)
         val span = Stagger.durationFor(index, durationMs)
         if (span <= 0) {
@@ -321,7 +371,7 @@ private fun SheetRow(
         enter.animateTo(
             targetValue = 1f,
             animationSpec = tween(
-                durationMillis = span,
+                durationMillis = themeState.animMillis(span),
                 delayMillis = delay.toInt(),
                 easing = FastOutSlowInEasing,
             ),
@@ -332,7 +382,7 @@ private fun SheetRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(height.dp)
+            .heightIn(min = maxOf(height, 48.0).dp)
             .graphicsLayer {
                 alpha = enter.value
                 scaleX = scale
@@ -344,14 +394,15 @@ private fun SheetRow(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
-            ),
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         Text(
             text = label,
             color = if (muted) c.textDim else c.text,
             fontSize = Typo.BODY.sp,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }

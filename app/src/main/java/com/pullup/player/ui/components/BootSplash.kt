@@ -90,6 +90,10 @@ fun BootSplash(onDone: () -> Unit) {
     // 用 `skipping` 当 key：它一变，上一轮的协程就被取消（等价原版 `_skip()` 里的 `_tween.kill()`），
     // 于是不会出现「跳过之后原动画还在后面接着跑」。
     LaunchedEffect(skipping) {
+        if (theme.reduceMotion) {
+            onDone()
+            return@LaunchedEffect
+        }
         if (skipping) {
             layerAlpha.animateTo(0f, tween(theme.anim(SKIP_FADE), easing = EaseInQuint))
         } else {

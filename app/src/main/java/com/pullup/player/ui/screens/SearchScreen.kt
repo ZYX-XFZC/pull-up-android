@@ -17,13 +17,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -42,10 +47,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pullup.player.data.Album
-import com.pullup.player.data.TextGuard
+import com.pullup.player.data.SearchCoordinator
 import com.pullup.player.data.Track
 import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
+import com.pullup.player.ui.components.ActionButton
 import com.pullup.player.ui.components.Cover
 import com.pullup.player.ui.components.EmptyState
 import com.pullup.player.ui.components.MessageCard
@@ -55,11 +61,6 @@ import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.pullShape
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-
-/** 输入防抖：停手 280ms 才真正发请求（原版 `_debounce.wait_time = 0.28`）。 */
-private const val DEBOUNCE_MS = 280L
 
 /**
  * 一次取多少条搜索结果（`SearchScreen.gd:14 const SEARCH_LIMIT := 100`）。
@@ -78,24 +79,23 @@ private const val CONTENT_GAP_DP = 9
 /** `Results` 间距 6px（`SearchScreen.gd:115`）⇒ 2dp。 */
 private const val LIST_GAP_DP = 2
 
-/** 输入框最小高 108px（`SearchScreen.gd:82`）⇒ 43dp；
- *  主题 `LineEdit/normal` 的内边距 34 / 20px（`AppTheme.gd:655-658`）⇒ 14 / 8dp。 */
-private const val FIELD_MIN_HEIGHT_DP = 43
+/** 搜索输入框至少 48dp，便于触控；原版 43dp 的视觉边界由内部留白保留。 */
+private const val FIELD_MIN_HEIGHT_DP = 48
 private const val FIELD_PAD_H_DP = 14
 private const val FIELD_PAD_V_DP = 8
 
-/** 模式标签 180×84px（`SearchScreen.gd:193`）⇒ 72×34dp；`ModeTabs` 间距 14px（`:97`）⇒ 6dp。 */
+/** 模式标签保留 72dp 最小宽度并提供 48dp 触控高度；间距 14px（`:97`）⇒ 6dp。 */
 private const val TAB_MIN_WIDTH_DP = 72
-private const val TAB_MIN_HEIGHT_DP = 34
+private const val TAB_MIN_HEIGHT_DP = 48
 private const val TAB_GAP_DP = 6
 
-/** 历史 chip 高 78px ⇒ 31dp；`✕` 钮 72×78px ⇒ 29×31dp；`HFlowContainer` h/v separation 14px ⇒ 6dp。 */
-private const val CHIP_MIN_HEIGHT_DP = 31
-private const val CHIP_REMOVE_WIDTH_DP = 29
+/** 搜索历史操作保持紧凑样式，并给每个词及删除按钮至少 48dp 触控区域。 */
+private const val CHIP_MIN_HEIGHT_DP = 48
+private const val CHIP_REMOVE_WIDTH_DP = 48
 private const val CHIP_GAP_DP = 6
 
-/** `清除全部` 最小高 70px（`SearchScreen.gd:366`）⇒ 28dp。 */
-private const val CLEAR_ALL_HEIGHT_DP = 28
+/** `清除全部` 至少 48dp 触控高度。 */
+private const val CLEAR_ALL_HEIGHT_DP = 48
 
 /** 默认按钮内边距 30 / 18px（`AppTheme.gd:627-630`）⇒ 12 / 7dp。 */
 private const val BUTTON_PAD_H_DP = 12
@@ -120,9 +120,9 @@ private const val ROW_INNER_GAP_DP = 9.6f
  * 搜索页（从首页推入的整页，`page = 1`）。移植自 Godot 版 `scripts/ui/SearchScreen.gd`。
  *
  * 版面逐条对齐原版 `_build()`（`SearchScreen.gd:58-125`）：`Content`（左右 `PAD_SCREEN`、
- * 上 72px、间距 22px）→ eyebrow `SEARCH` → 提问 `找点什么？` → 搜索输入框（圆角矩形的
+ * 上 72px、间距 22px）→ 提问 `找点什么？` → 搜索输入框（圆角矩形的
  * `field_box`、最小高 108px、聚焦时换 `ACCENT` 描边）→ 「单曲 / 专辑」模式标签 →
- * 结果滚动区（间距 6px）→ 页尾加载行 `搜索中…`。
+ * 结果滚动区（间距 6px）→ 页尾加载行 `搜索中…`。输入、模式切换与历史操作均提供至少 48dp 触控目标。
  * **页头、输入框与模式标签不随结果滚动**：原版的 `ScrollContainer` 只包住 `_results_box`。
  *
  * 四条承重细节：
@@ -136,7 +136,7 @@ private const val ROW_INNER_GAP_DP = 9.6f
  *
  * 空态用 `ui.components` 的 `EmptyState`（复刻原版 `Card.make_empty_state` 的图标盘造型），
  * 文案逐字照抄原版；接口失败与「专辑模式下没有专辑」仍是 `MessageCard`（原版那两处就是
- * `Card.make_message`，`SearchScreen.gd:180,286`）。历史词按任务要求只存在内存里（原版是 `user://search_history.cfg` 落盘）。
+ * `Card.make_message`，`SearchScreen.gd:180,286`）。搜索历史保存在本地，重启后保留。
  */
 @Composable
 fun SearchScreen() {
@@ -147,63 +147,23 @@ fun SearchScreen() {
 
     val current by app.playback.current.collectAsStateWithLifecycle()
 
-    var keyword by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    /** 是否已经为当前关键词搜过一次：用来区分「还没搜」与「搜了但没结果」。 */
-    var searched by remember { mutableStateOf(false) }
-    /** 最后一次真正发出去的关键词（原版 `_last_keyword`）：空态文案与迟到回包守卫都用它。 */
-    var lastKeyword by remember { mutableStateOf("") }
+    val coordinator = remember(app, scope) {
+        SearchCoordinator(
+            scope = scope,
+            search = { app.api.search(it, SEARCH_LIMIT) },
+            enrich = { app.api.enrich(it) },
+            onSearch = { app.searchHistory.remember(it) },
+        )
+    }
+    val searchState by coordinator.state.collectAsStateWithLifecycle()
+    val keyword = searchState.input
+    val results = searchState.results
+    val loading = searchState.loading
+    val error = searchState.error
     /** 「单曲 / 专辑」模式（原版 `_album_mode`，默认单曲）。 */
     var albumMode by remember { mutableStateOf(false) }
     // 搜索历史落盘（原版 `search_history.cfg`）：重启后还在。
     val recent by app.searchHistory.keywords.collectAsStateWithLifecycle()
-
-    /** 发一次搜索：search → enrich 补全，再按 id 合并回原列表（原版 `_run_search`）。 */
-    suspend fun runSearch(k: String) {
-        lastKeyword = k
-        // 记住了再搜：原版是搜之前就 `_remember(keyword)`。
-        app.searchHistory.remember(k)
-        loading = true
-        error = null
-        // 条数与原版一致取 100（`SearchScreen.gd:168` 传的是 SEARCH_LIMIT，不是默认的 30）。
-        val outcome = app.api.search(k, SEARCH_LIMIT)
-        // 迟到的回包：用户已经改了关键词，直接丢掉，别覆盖当前结果（原版 `_on_search_completed`）。
-        if (keyword.trim() != lastKeyword) return
-        outcome.fold(
-            onSuccess = { songs ->
-                // 搜索接口不回专辑/时长，用 enrich 补上再按 id 合并（原版靠 songs_enriched 重铺）。
-                val enriched = runCatching { app.api.enrich(songs) }.getOrDefault(emptyList())
-                val byId = enriched.associateBy { it.id }
-                results = songs.map { s -> byId[s.id] ?: s }
-                searched = true
-            },
-            onFailure = { e ->
-                results = emptyList()
-                searched = true
-                error = "搜索失败：" + TextGuard.mask(e.message ?: "未知错误")
-            },
-        )
-        loading = false
-    }
-
-    // 输入防抖：关键词一变就重来，上一个协程被取消（等于作废迟到回包）。
-    // 清空输入＝回到历史列表（原版 `_on_query_changed` → `_show_history()`）。
-    LaunchedEffect(keyword) {
-        val k = keyword.trim()
-        if (k.isEmpty()) {
-            results = emptyList()
-            searched = false
-            error = null
-            loading = false
-            return@LaunchedEffect
-        }
-        delay(DEBOUNCE_MS)
-        // 停手了但关键词没变（例如刚按回车搜过）就跳过，别白跑一趟（原版 `_on_debounce_timeout`）。
-        if (k == lastKeyword) return@LaunchedEffect
-        runSearch(k)
-    }
 
     val visible = app.blacklist.filterSongs(results)
     val currentId = current?.id
@@ -215,7 +175,6 @@ fun SearchScreen() {
             .padding(start = Dims.PAD_SCREEN.dp, end = Dims.PAD_SCREEN.dp, top = CONTENT_TOP_DP.dp),
         verticalArrangement = Arrangement.spacedBy(CONTENT_GAP_DP.dp),
     ) {
-        Text(text = "SEARCH", color = c.textDim, fontSize = Typo.EYEBROW.sp)
         Text(
             text = "找点什么？",
             color = c.text,
@@ -225,16 +184,15 @@ fun SearchScreen() {
 
         SearchField(
             value = keyword,
-            onValueChange = { keyword = it },
-            onSubmit = {
-                val k = keyword.trim()
-                // 回车＝立刻搜，不等防抖（原版 `_on_query_submitted`）。
-                if (k.isNotEmpty()) scope.launch { runSearch(k) }
-            },
+            onValueChange = coordinator::updateInput,
+            onSubmit = coordinator::submit,
         )
 
         // ---- 单曲 / 专辑：切模式只重铺结果，不重新请求 ----------------------
-        Row(horizontalArrangement = Arrangement.spacedBy(TAB_GAP_DP.dp)) {
+        Row(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(TAB_GAP_DP.dp),
+        ) {
             ModeTab(text = "单曲", active = !albumMode, onClick = { albumMode = false })
             ModeTab(text = "专辑", active = albumMode, onClick = { albumMode = true })
         }
@@ -251,19 +209,22 @@ fun SearchScreen() {
                 // 原版搜索时会先清空结果区，只在页尾留一行 `搜索中…`。
                 loading -> Unit
 
-                error != null -> MessageCard(error!!)
+                error != null -> {
+                    MessageCard(error)
+                    ActionButton(text = "重试搜索", onClick = coordinator::submit)
+                }
 
                 keyword.trim().isEmpty() -> RecentSearches(
                     recent = recent,
-                    onPick = { keyword = it },
+                    onPick = coordinator::updateInput,
                     onRemove = { app.searchHistory.remove(it) },
                     onClearAll = { app.searchHistory.clear() },
                 )
 
-                visible.isEmpty() && searched -> EmptyState(
+                visible.isEmpty() && searchState.searched -> EmptyState(
                     icon = "search",
                     // 逐字照抄原版（`SearchScreen.gd:278-280`）。
-                    title = "没找到「$lastKeyword」",
+                    title = "没找到「${searchState.query}」",
                     hint = "换个关键词试试\n歌手/ 歌名 / 专辑名都可以",
                 )
 
@@ -353,7 +314,7 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit, onSubmit
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().testTag("search-input"),
         singleLine = true,
         textStyle = TextStyle(color = c.text, fontSize = Typo.BODY.sp),
         cursorBrush = SolidColor(c.accent),
@@ -364,6 +325,7 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit, onSubmit
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .testTag("search-field")
                     .heightIn(min = FIELD_MIN_HEIGHT_DP.dp)
                     .clip(shape)
                     .background(if (focused) c.surfaceHi else c.surface)
@@ -373,7 +335,13 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit, onSubmit
             ) {
                 Box(Modifier.weight(1f)) {
                     if (value.isEmpty()) {
-                        Text("搜索歌曲、歌手、专辑", color = c.textDim, fontSize = Typo.BODY.sp)
+                        Text(
+                            "搜索歌曲、歌手、专辑",
+                            color = c.textDim,
+                            fontSize = Typo.BODY.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     inner()
                 }
@@ -385,8 +353,10 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit, onSubmit
                         modifier = Modifier
                             .padding(start = 10.dp)
                             .clip(pullShape(Dims.RADIUS_SMALL))
-                            .clickable { onValueChange("") }
-                            .padding(4.dp),
+                            .heightIn(min = FIELD_MIN_HEIGHT_DP.dp)
+                            .clickable(role = Role.Button, onClick = { onValueChange("") })
+                            .semantics { contentDescription = "清除搜索词" }
+                            .padding(horizontal = 12.dp),
                     )
                 }
             }
@@ -408,11 +378,11 @@ private fun ModeTab(text: String, active: Boolean, onClick: () -> Unit) {
             .heightIn(min = TAB_MIN_HEIGHT_DP.dp)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(if (active) c.accent else c.surface)
-            .clickable(onClick = onClick)
+            .selectable(selected = active, role = Role.Tab, onClick = onClick)
             .padding(horizontal = BUTTON_PAD_H_DP.dp, vertical = BUTTON_PAD_V_DP.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = if (active) c.bg else c.textDim, fontSize = Typo.SUB.sp)
+        Text(text = text, color = if (active) c.onAccent else c.textDim, fontSize = Typo.SUB.sp)
     }
 }
 
@@ -499,7 +469,8 @@ private fun RecentSearches(
                 .heightIn(min = CLEAR_ALL_HEIGHT_DP.dp)
                 .clip(pullShape(Dims.RADIUS_SMALL))
                 .background(c.surface)
-                .clickable(onClick = onClearAll)
+                .clickable(role = Role.Button, onClick = onClearAll)
+                .testTag("search-clear-all")
                 .padding(horizontal = BUTTON_PAD_H_DP.dp, vertical = BUTTON_PAD_V_DP.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -527,7 +498,9 @@ private fun RecentSearches(
                         .heightIn(min = CHIP_MIN_HEIGHT_DP.dp)
                         .clip(pullShape(Dims.RADIUS_SMALL))
                         .background(c.surface)
-                        .clickable { onPick(word) }
+                        .clickable(role = Role.Button) { onPick(word) }
+                        .semantics { contentDescription = "搜索 $word" }
+                        .testTag("search-history-$word")
                         .padding(horizontal = BUTTON_PAD_H_DP.dp, vertical = BUTTON_PAD_V_DP.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -540,7 +513,9 @@ private fun RecentSearches(
                         .clip(pullShape(Dims.RADIUS_SMALL))
                         // `panel_box(SURFACE_HI, RADIUS_SMALL, 26)`（`SearchScreen.gd:406`）。
                         .background(c.surfaceHi)
-                        .clickable { onRemove(word) },
+                        .clickable(role = Role.Button) { onRemove(word) }
+                        .semantics { contentDescription = "删除搜索历史：$word" }
+                        .testTag("search-history-remove-$word"),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(text = "✕", color = c.textDim, fontSize = Typo.META.sp)

@@ -1,0 +1,17 @@
+[meting-search]
+user = www-data
+group = www-data
+listen = /run/php/meting-search.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 8
+pm.process_idle_timeout = 10s
+pm.max_requests = 300
+clear_env = yes
+env[METING_PUBLIC_BASE_URL] = https://music-api.example.com/meting/
+php_admin_flag[display_errors] = off
+php_admin_flag[log_errors] = on
+php_admin_value[memory_limit] = 64M
+php_admin_value[max_execution_time] = 12

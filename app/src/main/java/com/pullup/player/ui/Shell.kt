@@ -24,11 +24,13 @@ interface Shell {
     fun goLibrary() = switchPage(PAGE_LIBRARY)
     fun goSettings() = switchPage(PAGE_SETTINGS)
 
-    /** 搜索不是 Tab，是从首页顶部推入的整页（原版 `go_search()`）。 */
+    /** 打开搜索页；既可由底栏直接进入，也可从首页搜索框或空态按钮进入。 */
     fun goSearch()
     fun closeSearch()
 
     fun openPlayer()
+    /** 打开播放器并直接显示其设置菜单，供系统设置页复用同一套播放选项。 */
+    fun openPlaybackSettings(openQuality: Boolean = false) = openPlayer()
     fun closePlayer()
 
     fun openArtist(song: Track)
@@ -51,6 +53,8 @@ interface Shell {
     /** 歌单详情。私密且未解锁时外壳负责先弹密码页。 */
     fun openPlaylist(id: String)
     fun openEditor()
+    /** 新建歌单后自动加入这首歌；与追加播放队列是独立操作。 */
+    fun openEditorForSong(song: Track) = openEditor()
 
     /**
      * 播放队列页（原版 `MainUI.gd:711-718 open_queue()` → `QueueScreen.gd`）。

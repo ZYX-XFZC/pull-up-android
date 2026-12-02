@@ -170,9 +170,13 @@ class Playlists(private val context: Context, private val favorites: Favorites) 
 
     /** 往自建歌单里加一首。成功返回 true，失败把中文原因写进 [lastError]。 */
     fun addSong(id: String, song: Track): Boolean {
-        // 与原版同口径（Godot Playlists.gd:193-196）：id ≤ 0 一律拒 —— 本地文件用负 id，
-        // 它们不在接口体系里，加进歌单后没法回查封面/时长。
-        if (song.id <= 0L) {
+        // 本地导入歌曲以私有目录文件路径作为身份，不伪造远程平台 ID。
+        // 远程歌曲则必须有平台原生 ID，避免歌单中出现无法重新解析的条目。
+        if (song.local && (song.path.isBlank() || !File(song.path).isFile)) {
+            lastError = "找不到本地歌曲文件"
+            return false
+        }
+        if (!song.local && !song.hasRemoteIdentity) {
             lastError = "这首歌没有 id，加不进去"
             return false
         }
@@ -187,7 +191,7 @@ class Playlists(private val context: Context, private val favorites: Favorites) 
             lastError = "找不到这个歌单"
             return false
         }
-        if (pl.songs.any { it.id == song.id && song.id != 0L }) {
+        if (pl.songs.any { it.identity == song.identity }) {
             lastError = "「${pl.name}」里已经有这首了"
             return false
         }
@@ -198,6 +202,14 @@ class Playlists(private val context: Context, private val favorites: Favorites) 
     fun removeSong(id: String, songId: Long) {
         val pl = user.firstOrNull { it.id == id } ?: return
         val next = pl.songs.filterNot { it.id == songId }
+        if (next.size == pl.songs.size) return
+        replace(pl.copy(songs = next, trackCount = next.size, updatedAt = System.currentTimeMillis()))
+    }
+
+    /** 移除指定歌曲引用；本地文件 ID 由哈希生成可能碰撞，因此按本地路径身份精确匹配。 */
+    fun removeSong(id: String, song: Track) {
+        val pl = user.firstOrNull { it.id == id } ?: return
+        val next = pl.songs.filterNot { it.identity == song.identity }
         if (next.size == pl.songs.size) return
         replace(pl.copy(songs = next, trackCount = next.size, updatedAt = System.currentTimeMillis()))
     }

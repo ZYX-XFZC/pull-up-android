@@ -1,0 +1,37 @@
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log off;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name music-api.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location = /meting {
+        return 308 http://$host/meting/;
+    }
+
+    location = /meting/ {
+        limit_req zone=meting_search burst=10 nodelay;
+        limit_req_status 429;
+        access_log off;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /opt/meting-search/index.php;
+        fastcgi_param HTTPS $https if_not_empty;
+        fastcgi_pass unix:/run/php/meting-search.sock;
+        fastcgi_connect_timeout 2s;
+        fastcgi_read_timeout 15s;
+    }
+
+    location / {
+        return 404;
+    }
+}

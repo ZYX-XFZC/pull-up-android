@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -118,9 +119,7 @@ private const val PASSWORD_MAX = 32
  *   字符串（`Playlists` 只存 sha256 摘要），键盘页是给「设置密码」用的另一页（2.15）。
  * - 标题是**歌单名**（过 `TextGuard.mask`，缺省「私密歌单」）；副标题固定
  *   「这个歌单被设为私密，输入密码才能进入」（`PasswordScreen.gd:21-22`）。
- * - **输错一次就直接跳到「页面被吃了」**：原版 `_submit` 的 else 分支写「密码不对」后
- *   立刻 `close()` 并 `rejected.emit(id)`（`:134-136`），首页收到便打开 `EatenScreen`
- *   （错误文案只在页面存续的瞬间可见）。原版**没有任何连错计数**，所以这里也没有。
+ * - 输入错误留在本页提示并允许重试，避免打断解锁流程。
  *
  * 校验走 `Playlists.unlock(id, text)` 一次（它内部先 `verify` 比对 sha256 摘要、再记下
  * 本次会话的解锁 id）；`unlock` 对**没有密码的歌单**返回 true —— 这个页面被误开时不会把人锁死。
@@ -135,7 +134,6 @@ private const val PASSWORD_MAX = 32
 fun PasswordOverlay(
     playlistId: String,
     onUnlocked: () -> Unit,
-    onEaten: () -> Unit,
     onClose: () -> Unit,
 ) {
     val app = LocalApp.current
@@ -158,9 +156,7 @@ fun PasswordOverlay(
             onUnlocked()
             return
         }
-        // else 分支：写错误文案 + close() + rejected.emit(id) ⇒ 首页随即打开 EatenScreen。
-        error = "密码不对"
-        onEaten()
+        error = "密码不正确，请重试"
     }
 
     Column(
@@ -204,7 +200,10 @@ fun PasswordOverlay(
         // TopPad：把这一组压到竖直中线（原版 TopPad/BottomPad 各占一半剩余空间）。
         Spacer(Modifier.weight(1f))
 
-        PasswordField(value = code, onValueChange = { code = it.take(PASSWORD_MAX) }, onSubmit = { submit() })
+        PasswordField(value = code, onValueChange = {
+            code = it.take(PASSWORD_MAX)
+            error = ""
+        }, onSubmit = { submit() })
 
         // 原版 content 里的顺序是「输入框 → 进入歌单 → 错误提示」，间距 content.separation = 12px → 4.8dp
         // （PasswordScreen.gd:24-71, SubScreen.gd:182）。
@@ -262,7 +261,7 @@ private fun PasswordField(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(FIELD_HEIGHT_DP.dp)
+                .heightIn(min = FIELD_HEIGHT_DP.dp)
                 .clip(pullShape(Dims.RADIUS_SMALL))
                 .background(if (focused) c.surfaceHi else c.surface)
                 .border(
@@ -339,7 +338,7 @@ internal fun PasscodeDots(code: String) {
 internal fun ErrorLabel(text: String, centered: Boolean = true) {
     val c = PullTheme.colors
     Box(
-        modifier = Modifier.fillMaxWidth().height(16.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 16.dp),
         contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart,
     ) {
         if (text.isNotEmpty()) {
@@ -425,17 +424,18 @@ private fun KeypadKey(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) Motion.PRESS_SCALE else 1f,
-        animationSpec = tween(durationMillis = if (pressed) PRESS_IN_MS else PRESS_OUT_MS),
+        animationSpec = tween(durationMillis = PullTheme.state.animMillis(if (pressed) PRESS_IN_MS else PRESS_OUT_MS)),
         label = "keypadPress",
     )
 
     Box(
         modifier = modifier
-            .height(PASSCODE_KEY_HEIGHT_DP.dp)
+            .heightIn(min = PASSCODE_KEY_HEIGHT_DP.dp)
             .scale(scale)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(if (pressed) c.surfaceHi else color)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, color = c.text, fontSize = fontSize, fontWeight = FontWeight.Medium)
@@ -471,7 +471,7 @@ internal fun PressButton(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) Motion.PRESS_SCALE else 1f,
-        animationSpec = tween(durationMillis = if (pressed) PRESS_IN_MS else PRESS_OUT_MS),
+        animationSpec = tween(durationMillis = PullTheme.state.animMillis(if (pressed) PRESS_IN_MS else PRESS_OUT_MS)),
         label = "pressButton",
     )
 
@@ -484,11 +484,12 @@ internal fun PressButton(
 
     Box(
         modifier = modifier
-            .height(FIELD_HEIGHT_DP.dp)
+            .heightIn(min = FIELD_HEIGHT_DP.dp)
             .scale(scale)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(bg)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, color = fg, fontSize = Typo.SUB.sp, fontWeight = FontWeight.Medium)

@@ -12,6 +12,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -19,9 +20,11 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import com.pullup.player.data.History
 import com.pullup.player.data.MusicApi
 import com.pullup.player.data.Preferences
+import com.pullup.player.data.Quality
 import com.pullup.player.data.TextGuard
 import com.pullup.player.data.Track
 import com.pullup.player.data.UrlResult
@@ -31,6 +34,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +46,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -55,11 +60,13 @@ import java.util.concurrent.TimeUnit
  *   单次播放 → 用 `pauseAtEndOfMediaItems` 播完即停（配合重复次数递减）。
  * - 磁盘缓存用 Media3 的 SimpleCache（200MiB，LRU），对应原版 user://audio_cache。
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackController(
     context: Context,
     private val api: MusicApi,
     private val prefs: Preferences,
     private val history: History,
+    mediaSourceFactory: MediaSource.Factory? = null,
 ) {
 
     companion object {
@@ -101,12 +108,18 @@ class PlaybackController(
         LeastRecentlyUsedCacheEvictor(CACHE_MAX_BYTES),
     )
 
-    /** song id → Track，供解析器查 MeTing 预解析过的 stream。 */
+    /** 播放标识 → Track；本地文件按路径区分，兼容旧会话里重复的负 id。 */
     @Volatile
-    private var tracksById: Map<Long, Track> = emptyMap()
+    private var tracksByKey: Map<String, Track> = emptyMap()
+
+    @Volatile
+    private var currentSourceUri: Uri? = null
+
+    /** 预取也可能先完成解析，转到该媒体项时恢复它实际打开的档位。 */
+    private val resolvedQualities = ConcurrentHashMap<Uri, String>()
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(buildDataSourceFactory()))
+        .setMediaSourceFactory(mediaSourceFactory ?: DefaultMediaSourceFactory(buildDataSourceFactory(context)))
         .setHandleAudioBecomingNoisy(true)
         // 接管音频焦点：来电、别的 App 出声时自动压低/暂停，放开后自动恢复（原版没有，属于补齐）。
         .setAudioAttributes(
@@ -128,8 +141,14 @@ class PlaybackController(
     private val _current = MutableStateFlow<Track?>(null)
     val current: StateFlow<Track?> = _current.asStateFlow()
 
+    private val _currentQueueIndex = MutableStateFlow(-1)
+    val currentQueueIndex: StateFlow<Int> = _currentQueueIndex.asStateFlow()
+
     private val _playing = MutableStateFlow(false)
     val playing: StateFlow<Boolean> = _playing.asStateFlow()
+
+    private val _playWhenReady = MutableStateFlow(false)
+    val playWhenReady: StateFlow<Boolean> = _playWhenReady.asStateFlow()
 
     private val _position = MutableStateFlow(0L)
     val position: StateFlow<Long> = _position.asStateFlow()
@@ -179,6 +198,10 @@ class PlaybackController(
     private var fallbackTried = false
     private var sleepJob: Job? = null
     private var tickJob: Job? = null
+    private var retryJob: Job? = null
+    private var playbackGeneration = 0L
+    @Volatile
+    private var retryQuality: Pair<String, String>? = null
     private val sessionFile = File(context.applicationContext.filesDir, "play_session.json")
 
     // ---- 初始化 ------------------------------------------------------------
@@ -186,6 +209,7 @@ class PlaybackController(
     init {
         // ★ 恢复会话前的 shuffle 状态到 ExoPlayer
         player.shuffleModeEnabled = _shuffle.value
+        player.playbackParameters = PlaybackParameters(_speed.value, _speed.value)
         syncPlayModeToPlayer()
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -193,12 +217,29 @@ class PlaybackController(
                 if (isPlaying) startTicker() else stopTicker()
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                _playWhenReady.value = playWhenReady
+                if (!playWhenReady) cancelPendingRetry()
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                updatePlaybackState()
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val track = mediaItem?.mediaId?.toLongOrNull()?.let { tracksById[it] }
+                val track = mediaItem?.mediaId?.let { tracksByKey[it] }
+                currentSourceUri = mediaItem?.localConfiguration?.uri
+                if (track?.playbackKey != _current.value?.playbackKey || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+                    cancelPendingRetry()
+                    fallbackTried = false
+                    _error.value = null
+                    _position.value = 0L
+                    _duration.value = 0L
+                }
                 if (track != null) {
                     _current.value = track
-                    // 换歌就把上一首的实际档位清掉：它属于上一首歌，留着会显示错的档位。
-                    _servedQuality.value = ""
+                    // 使用当前媒体源的解析结果；没有结果时不沿用上一首的档位。
+                    _servedQuality.value = currentSourceUri?.let { resolvedQualities[it] }.orEmpty()
                     // 真的开始播了才进历史 —— 下载失败/格式不支持永远不进。
                     history.record(track)
                 }
@@ -225,38 +266,53 @@ class PlaybackController(
 
     // ---- 地址解析 ----------------------------------------------------------
 
-    private fun buildDataSourceFactory(): DataSource.Factory {
+    private fun buildDataSourceFactory(context: Context): DataSource.Factory {
         val upstream = OkHttpDataSource.Factory(okHttp)
         val cached = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-        return ResolvingDataSource.Factory(cached) { spec: DataSpec ->
+        val remote = ResolvingDataSource.Factory(cached) { spec: DataSpec ->
             val uri = spec.uri
             if (uri.scheme != PSEUDO_SCHEME) {
                 spec
             } else {
-                val songId = uri.lastPathSegment?.toLongOrNull() ?: 0L
-                val known = tracksById[songId]?.stream.orEmpty()
-                when (val r = runBlocking { api.getSongUrl(songId, prefs.qualityKey(), known) }) {
+                val routeKey = uri.getQueryParameter("key")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: uri.lastPathSegment.orEmpty()
+                val track = tracksByKey[routeKey]
+                val songId = track?.id ?: uri.lastPathSegment?.toLongOrNull() ?: 0L
+                val known = track?.stream.orEmpty()
+                val quality = retryQuality?.takeIf { it.first == track?.playbackKey }?.second ?: prefs.qualityKey()
+                when (val r = runBlocking { api.getSongUrl(songId, quality, known, track) }) {
                     is UrlResult.Ok -> {
                         // 服务端实际下发的档位可能低于我们请求的档位（无版权歌曲一律降级），
                         // 如实记下来给播放页显示 —— 不能把用户选的档位当成已生效。
-                        if (r.served.isNotEmpty()) _servedQuality.value = r.served
+                        recordResolvedQuality(uri, r.served)
                         spec.buildUpon().setUri(r.url.toUri()).build()
                     }
                     is UrlResult.Fail -> throw IOException(r.error)
                 }
             }
         }
+        // file:// 由本地文件源读取；在线歌曲再进入地址解析与网络缓存。
+        return DefaultDataSource.Factory(context, remote)
     }
 
-    private fun Track.toMediaItem(): MediaItem {
+    private fun recordResolvedQuality(uri: Uri, served: String) {
+        resolvedQualities[uri] = served
+        // 媒体转场也在主线程处理，检查与回写不能被切歌插入。
+        scope.launch {
+            if (currentSourceUri == uri) _servedQuality.value = served
+        }
+    }
+
+    private fun Track.toMediaItem(generation: Long = 0L): MediaItem {
         val uri: Uri = if (local && path.isNotEmpty()) {
             File(path).toUri()
         } else {
-            "$PSEUDO_SCHEME://song/$id".toUri()
+            "$PSEUDO_SCHEME://song/$id?key=${Uri.encode(playbackKey)}&generation=$generation".toUri()
         }
         val meta = MediaMetadata.Builder()
             .setTitle(name)
@@ -265,7 +321,7 @@ class PlaybackController(
             .apply { if (cover.isNotBlank()) setArtworkUri(cover.toUri()) }
             .build()
         return MediaItem.Builder()
-            .setMediaId(id.toString())
+            .setMediaId(playbackKey)
             .setUri(uri)
             .setMediaMetadata(meta)
             .build()
@@ -286,7 +342,7 @@ class PlaybackController(
             index = 0
         } else {
             effective = list
-            index = list.indexOfFirst { it.id == song.id }
+            index = list.indexOfFirst { it.playbackKey == song.playbackKey }
             if (index < 0) {
                 effective = listOf(song)
                 index = 0
@@ -298,7 +354,9 @@ class PlaybackController(
     fun playAtIndex(index: Int) {
         val q = _queue.value
         if (index !in q.indices) return
+        beginPlaybackRequest()
         player.seekTo(index, 0L)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.playWhenReady = true
         _current.value = q[index]
     }
@@ -306,7 +364,9 @@ class PlaybackController(
     /** 下一首。开了随机就交给 ExoPlayer 的 shuffle 顺序。 */
     fun playNext() {
         if (_queue.value.isEmpty()) return
+        beginPlaybackRequest()
         player.seekToNextMediaItem()
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.playWhenReady = true
     }
 
@@ -318,8 +378,10 @@ class PlaybackController(
         if (q.isEmpty()) return
         val idx = currentIndex()
         if (idx < 0) return
+        beginPlaybackRequest()
         val prev = if (idx - 1 < 0) q.lastIndex else idx - 1
         player.seekTo(prev, 0L)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.playWhenReady = true
     }
 
@@ -334,25 +396,38 @@ class PlaybackController(
         val at = (idx + 1).coerceAtMost(q.size)
         q.add(at, song)
         _queue.value = q
-        tracksById = tracksById + (song.id to song)
-        player.addMediaItem(at, song.toMediaItem())
+        tracksByKey = tracksByKey + (song.playbackKey to song)
+        player.addMediaItem(at, song.toMediaItem(generation = playbackGeneration))
     }
 
     fun setQueue(list: List<Track>, index: Int, autoplay: Boolean) {
+        if (list.isEmpty()) {
+            clearQueue()
+            return
+        }
+        beginPlaybackRequest()
+        resolvedQualities.clear()
+        val selectedIndex = index.coerceIn(list.indices)
         _queue.value = list
-        tracksById = tracksById + list.associateBy { it.id }
-        player.setMediaItems(list.map { it.toMediaItem() }, index.coerceIn(0, (list.size - 1).coerceAtLeast(0)), 0L)
-        fallbackTried = false
+        tracksByKey = list.associateBy { it.playbackKey }
+        _current.value = list[selectedIndex]
+        _position.value = 0L
+        _duration.value = 0L
+        player.playWhenReady = autoplay
+        val items = list.map { it.toMediaItem(generation = playbackGeneration) }
+        currentSourceUri = items[selectedIndex].localConfiguration?.uri
+        player.setMediaItems(items, selectedIndex, 0L)
         playsLeft = _repeatCount.value
         player.prepare()
-        if (autoplay) player.playWhenReady = true
-        _current.value = list.getOrNull(index)
+        updatePlaybackState()
         saveSession()
     }
 
     private fun currentIndex(): Int {
-        val id = _current.value?.id ?: return player.currentMediaItemIndex
-        val idx = _queue.value.indexOfFirst { it.id == id }
+        val key = _current.value?.playbackKey ?: return player.currentMediaItemIndex
+        val playerIndex = player.currentMediaItemIndex
+        if (_queue.value.getOrNull(playerIndex)?.playbackKey == key) return playerIndex
+        val idx = _queue.value.indexOfFirst { it.playbackKey == key }
         return if (idx >= 0) idx else player.currentMediaItemIndex
     }
 
@@ -362,7 +437,7 @@ class PlaybackController(
      * 与 [playSong] 的区别：`playSong()` 会**换掉整条队列**（列表页点歌就是那个语义），
      * 这里只往现有队列尾部添一首，当前这首继续播，轮到它时再按现在的播放模式走
      * （随机 / 单曲循环 / 列表循环 / 单次的走向一律交给 `_on_finished()` 的现成逻辑）。
-     * 已经在队列里就不重复添加（按歌曲 id 判重，与 `_index_of` 同口径）。
+     * 已经在队列里就不重复添加（本地歌曲按路径判重）。
      *
      * 返回 true ＝ 真的加进去了；false ＝ 队列里已经有了（或 [song] 是空的）。
      * 队列本来就是空的时候，这一首直接开播 —— 否则「加入队列」等于什么都没发生。
@@ -374,10 +449,10 @@ class PlaybackController(
             playSong(song, listOf(song))
             return true
         }
-        if (q.any { it.id == song.id }) return false
+        if (q.any { it.playbackKey == song.playbackKey }) return false
         _queue.value = q + song
-        tracksById = tracksById + (song.id to song)
-        player.addMediaItem(song.toMediaItem())
+        tracksByKey = tracksByKey + (song.playbackKey to song)
+        player.addMediaItem(song.toMediaItem(generation = playbackGeneration))
         saveSession()
         return true
     }
@@ -395,17 +470,22 @@ class PlaybackController(
      *     所以调用方要先跳走再删（队列页对当前行不显示「×」）。
      *
      * 删除点落在当前曲目**之前**时下标要跟着前移：这里不用手动算，
-     * [currentIndex] 是拿 `_current.value` 的 id 去新队列里现查的，天然对齐。
+     * [currentIndex] 优先取播放器的实际位置，再按播放标识兜底。
      */
     fun removeFromQueue(index: Int): Boolean {
         val q = _queue.value
         if (index < 0 || index >= q.size) return false
         if (q.size <= 1) return false
-        if (index == currentIndex()) return false
+        val playingIndex = currentIndex()
+        if (index == playingIndex) return false
         val next = q.toMutableList()
         next.removeAt(index)
         _queue.value = next
         player.removeMediaItem(index)
+        // ExoPlayer publishes the shifted index asynchronously. Update the
+        // Compose state immediately so the row protection follows the same
+        // current occurrence during the recomposition in between.
+        _currentQueueIndex.value = if (index < playingIndex) playingIndex - 1 else playingIndex
         saveSession()
         return true
     }
@@ -417,8 +497,12 @@ class PlaybackController(
      * 这里直接把队列与当前曲目一起归零，播放器停掉。
      */
     fun clearQueue() {
+        beginPlaybackRequest()
         if (_queue.value.isEmpty() && _current.value == null) return
         _queue.value = emptyList()
+        tracksByKey = emptyMap()
+        resolvedQualities.clear()
+        currentSourceUri = null
         player.clearMediaItems()
         _current.value = null
         _duration.value = 0L
@@ -434,12 +518,19 @@ class PlaybackController(
      * 暂停中 → 继续；播放中 → 暂停；有流但停了 → **从原位置**继续；什么都没有 → 起当前曲。
      */
     fun togglePlayPause() {
+        if (_current.value == null) return
         when {
-            !player.playWhenReady && player.playbackState != Player.STATE_IDLE -> player.playWhenReady = true
-            player.isPlaying -> player.playWhenReady = false
-            player.playbackState != Player.STATE_IDLE -> player.playWhenReady = true
-            else -> _current.value?.let { startCurrent() }
+            retryJob?.isActive == true || (player.playWhenReady && player.playbackState != Player.STATE_IDLE) -> {
+                cancelPendingRetry()
+                player.pause()
+            }
+            player.playerError != null || player.playbackState == Player.STATE_IDLE -> retryCurrent()
+            else -> {
+                if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
+                player.play()
+            }
         }
+        updatePlaybackState()
     }
 
     fun seek(positionMs: Long) {
@@ -450,30 +541,40 @@ class PlaybackController(
     }
 
     fun stop() {
+        cancelPendingRetry()
+        player.playWhenReady = false
         player.stop()
         _playing.value = false
         _position.value = 0L
+        _loading.value = false
+        _playWhenReady.value = false
     }
 
     fun startCurrent() {
         val song = _current.value ?: return
         val q = _queue.value.ifEmpty { listOf(song) }
-        val idx = q.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+        val idx = q.indexOfFirst { it.playbackKey == song.playbackKey }.coerceAtLeast(0)
         setQueue(q, idx, autoplay = true)
     }
 
     /** 切码率重解析当前曲，保住播放位置。 */
     fun reloadQuality() {
         val song = _current.value ?: return
-        if (song.id <= 0L) return
-        val at = player.currentPosition
-        api.invalidateSongUrl(song.id)
-        // 幻协议下换个 key 就能绕过缓存：把媒体项换成「同 id + 新 generation」。
+        if (!song.hasRemoteIdentity) return
         val idx = player.currentMediaItemIndex
-        player.replaceMediaItem(idx, song.toMediaItem())
+        if (idx !in 0 until player.mediaItemCount) return
+        val resume = player.playWhenReady
+        beginPlaybackRequest()
+        val at = player.currentPosition
+        api.invalidateSongUrl(song)
+        // URI 必须变化，Media3 才会重建媒体源，而不是继续沿用已打开的旧音频流。
+        val item = song.toMediaItem(generation = playbackGeneration)
+        currentSourceUri = item.localConfiguration?.uri
+        player.replaceMediaItem(idx, item)
         player.seekTo(idx, at)
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = resume
+        updatePlaybackState()
     }
 
     fun setSpeed(value: Float) {
@@ -559,11 +660,7 @@ class PlaybackController(
         if (tickJob?.isActive == true) return
         tickJob = scope.launch {
             while (true) {
-                _position.value = player.currentPosition.coerceAtLeast(0L)
-                val d = player.duration
-                _duration.value = if (d == C.TIME_UNSET || d < 0L) 0L else d
-                _loading.value = player.playbackState == Player.STATE_BUFFERING
-                reportLocalDuration(_duration.value)
+                updatePlaybackState()
                 delay(TICK_MS)
             }
         }
@@ -587,6 +684,46 @@ class PlaybackController(
         tickJob = null
     }
 
+    private fun updatePlaybackState() {
+        _currentQueueIndex.value = player.currentMediaItemIndex.takeIf { it in 0 until player.mediaItemCount } ?: -1
+        _playing.value = player.isPlaying
+        _playWhenReady.value = player.playWhenReady
+        _loading.value = retryJob?.isActive == true || player.playbackState == Player.STATE_BUFFERING
+        _position.value = player.currentPosition.coerceAtLeast(0L)
+        val d = player.duration
+        _duration.value = if (d == C.TIME_UNSET || d < 0L) 0L else d
+        if (player.playbackState == Player.STATE_READY) {
+            _error.value = null
+            reportLocalDuration(_duration.value)
+        }
+    }
+
+    private fun cancelPendingRetry() {
+        playbackGeneration++
+        retryJob?.cancel()
+        retryJob = null
+        retryQuality = null
+        _loading.value = player.playbackState == Player.STATE_BUFFERING
+    }
+
+    private fun beginPlaybackRequest() {
+        cancelPendingRetry()
+        fallbackTried = false
+        _error.value = null
+        _servedQuality.value = ""
+    }
+
+    /** 重新准备当前媒体项，保留队列和进度。 */
+    fun retryCurrent() {
+        val song = _current.value ?: return
+        if (player.currentMediaItem?.mediaId != song.playbackKey) return
+        beginPlaybackRequest()
+        if (!song.local) api.invalidateSongUrl(song)
+        player.prepare()
+        player.playWhenReady = true
+        updatePlaybackState()
+    }
+
     // ---- 失败与重试 --------------------------------------------------------
 
     private fun onPlaybackError(e: PlaybackException) {
@@ -601,23 +738,31 @@ class PlaybackController(
             else -> "音频下载失败"
         }
         val song = _current.value
-        if (song != null && song.id > 0L && !fallbackTried) {
-            // 每首只降级重试一次：高档位最容易回 FLAC，先退一档再试。
+        if (song != null && song.hasRemoteIdentity && !fallbackTried && player.playWhenReady) {
+            cancelPendingRetry()
             fallbackTried = true
-            api.invalidateSongUrl(song.id)
-            prefs.setBitrateIndex(lowerQualityIndex())
-            scope.launch {
+            api.invalidateSongUrl(song)
+            // 降级只影响这次重试，保留用户选择的全局音质。
+            retryQuality = song.playbackKey to Quality.LEVELS[lowerQualityIndex()].key
+            val generation = playbackGeneration
+            val mediaId = song.playbackKey
+            _loading.value = true
+            retryJob = scope.launch {
                 delay(120)
-                val idx = player.currentMediaItemIndex
-                player.replaceMediaItem(idx, song.toMediaItem())
+                if (generation != playbackGeneration || _current.value?.playbackKey != song.playbackKey ||
+                    player.currentMediaItem?.mediaId != mediaId || !player.playWhenReady
+                ) return@launch
+                retryJob = null
                 player.prepare()
-                player.playWhenReady = true
+                updatePlaybackState()
             }
             return
         }
         _loading.value = false
         _playing.value = false
         _error.value = TextGuard.mask(reason)
+        player.playWhenReady = false
+        _playWhenReady.value = false
     }
 
     /**
@@ -632,11 +777,14 @@ class PlaybackController(
     // ---- 会话持久化 --------------------------------------------------------
 
     private fun sessionJson(): JSONObject {
-        val q = _queue.value.take(SESSION_MAX_SONGS)
+        val all = _queue.value
+        val index = currentIndex().coerceIn(0, all.lastIndex.coerceAtLeast(0))
+        val start = (index - SESSION_MAX_SONGS / 2).coerceIn(0, (all.size - SESSION_MAX_SONGS).coerceAtLeast(0))
+        val q = all.drop(start).take(SESSION_MAX_SONGS)
         return JSONObject().apply {
             put("playlist", JSONArray().also { arr -> q.forEach { arr.put(it.toJson()) } })
-            put("index", currentIndex().coerceAtLeast(0))
-            _current.value?.let { put("song", it.toJson()) }
+            put("index", index - start)
+            q.getOrNull(index - start)?.let { put("song", it.toJson()) }
             put("position", player.currentPosition.coerceAtLeast(0L) / 1000.0)
             // ★ 会话里也带上播放模式（prefs 已经存了，这里作为双保险）
             put("playMode", _playMode.value)
@@ -662,23 +810,27 @@ class PlaybackController(
         val songs = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { trackFromJson(it) } }
         if (songs.isEmpty()) return false
         val index = o.optInt("index", 0).coerceIn(0, songs.lastIndex)
-        val saved = o.optJSONObject("song")?.let { trackFromJson(it) }
-        val song = saved ?: songs[index]
+        val song = songs[index]
         val resumeSeconds = o.optDouble("position", 0.0).coerceAtLeast(0.0)
 
         _queue.value = songs
-        tracksById = tracksById + songs.associateBy { it.id }
-        player.setMediaItems(songs.map { it.toMediaItem() }, index, (resumeSeconds * 1000).toLong())
-        player.prepare()
+        tracksByKey = songs.associateBy { it.playbackKey }
+        val items = songs.map { it.toMediaItem(generation = playbackGeneration) }
+        currentSourceUri = items[index].localConfiguration?.uri
+        player.setMediaItems(items, index, (resumeSeconds * 1000).toLong())
         player.playWhenReady = false
+        player.prepare()
         _current.value = song
         _position.value = (resumeSeconds * 1000).toLong()
+        updatePlaybackState()
         return true
     }
 
     fun release() {
+        cancelPendingRetry()
         stopTicker()
         sleepJob?.cancel()
+        scope.cancel()
         player.release()
         runCatching { cache.release() }
     }

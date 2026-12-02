@@ -13,44 +13,31 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import com.pullup.player.R
 
-/**
- * 图标集：`res/drawable-nodpi/<name>.png`（白色图形 + 透明底），带缓存。
- * 移植自 `scripts/ui/IconSet.gd` + `scripts/ui/IconView.gd`。
- *
- * 原版这些图是从一整张 1254×1254 的图里按坐标裁出来的（`scripts/dev/IconLabeller.gd`），
- * 20 张 256×256 的 PNG 共 115,183 B。**取不到图时退回兜底绘制，图缺了也不会白屏**
- * （`IconSet.gd:6`、`IconView.gd:36-37`：兜底画一个半透明圆点）。
- *
- * 为什么值得把 PNG 搬过来：Material 的 `Icons.Rounded.*` 是另一套笔画与光学尺寸，
- * 原版所有按钮/导航/空态图标都是这套图 —— 用 Material 图标会让「重构」变成「重新设计」，
- * 而用户 m02624 明确要求恢复原样。
- *
- * 尺寸口径（`IconView.gd:24,32-33`）：图标占控件**短边**的 `ratio`（默认 0.52），居中。
- */
+/** Official Google Material Symbols Rounded VectorDrawables, mapped to stable UI semantics. */
 private const val DEFAULT_RATIO = 0.52f
 
-/** 图标名 → drawable 资源 id。名字与原版 `assets/icons_v2/<name>.png` 一一对应。 */
+/** 保持稳定的语义名称，页面可在不依赖外部图标库的情况下按需换肤。 */
 private fun iconRes(name: String): Int? = when (name) {
-    "add" -> R.drawable.add
-    "album" -> R.drawable.album
-    "chevron_down" -> R.drawable.chevron_down
-    "heart" -> R.drawable.heart
-    "heart_filled" -> R.drawable.heart_filled
-    "home" -> R.drawable.home
-    "library" -> R.drawable.library
-    "more" -> R.drawable.more
-    "next" -> R.drawable.next
-    "pause" -> R.drawable.pause
-    "play" -> R.drawable.play
-    "prev" -> R.drawable.prev
-    "repeat" -> R.drawable.repeat
-    "repeat_off" -> R.drawable.repeat_off
-    "repeat_one" -> R.drawable.repeat_one
-    "search" -> R.drawable.search
-    "settings" -> R.drawable.settings
-    "shuffle" -> R.drawable.shuffle
-    "shuffle_off" -> R.drawable.shuffle_off
-    "timer" -> R.drawable.timer
+    "add" -> R.drawable.symbol_add
+    "album" -> R.drawable.symbol_album
+    "chevron_down" -> R.drawable.symbol_chevron_down
+    "heart" -> R.drawable.symbol_heart
+    "heart_filled" -> R.drawable.symbol_heart_filled
+    "home" -> R.drawable.symbol_home
+    "library" -> R.drawable.symbol_library
+    "more" -> R.drawable.symbol_more
+    "next" -> R.drawable.symbol_next
+    "pause" -> R.drawable.symbol_pause
+    "play" -> R.drawable.symbol_play
+    "prev" -> R.drawable.symbol_prev
+    "repeat" -> R.drawable.symbol_repeat
+    "repeat_off" -> R.drawable.symbol_repeat_off
+    "repeat_one" -> R.drawable.symbol_repeat_one
+    "search" -> R.drawable.symbol_search
+    "settings" -> R.drawable.symbol_settings
+    "shuffle" -> R.drawable.symbol_shuffle
+    "shuffle_off" -> R.drawable.symbol_shuffle_off
+    "timer" -> R.drawable.symbol_timer
     else -> null
 }
 
@@ -58,10 +45,9 @@ private fun iconRes(name: String): Int? = when (name) {
 fun hasIconAsset(name: String): Boolean = iconRes(name) != null
 
 /**
- * 把图标集里的一张图居中画出来，并按 [color] 染色（原图是纯白，可以随便染）。
+ * 绘制官方 Google Material Symbols Rounded 图标，并按 [color] 染色。
  *
- * 找不到 [name] 对应的图时画一个半透明圆点 —— 与 `IconView.gd:36-37` 的兜底一致，
- * 保证任何情况下都不是白块。
+ * 找不到 [name] 对应的图时画一个半透明圆点，保证任何情况下都不是白块。
  *
  * [modifier] 决定图标占据的方框；图标在其中按短边的 [ratio] 居中。
  */

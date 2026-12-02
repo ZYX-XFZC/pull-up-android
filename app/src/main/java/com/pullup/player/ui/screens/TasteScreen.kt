@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -15,17 +16,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,8 +46,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,14 +65,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pullup.player.data.Preferences
+import com.pullup.player.data.TasteModel
 import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
 import com.pullup.player.ui.components.RoundIconButton
+import com.pullup.player.ui.components.IconAsset
+import com.pullup.player.ui.components.PullSlider
 import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.pullShape
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 口味偏好（独立整页）。移植自 Godot 版 `scripts/ui/TasteScreen.gd`（`extends SubScreen`）。
@@ -111,17 +129,19 @@ fun TasteScreen() {
         // SubScreen 骨架 Column separation 22px → 8.8dp。
         verticalArrangement = Arrangement.spacedBy(8.8.dp),
     ) {
-        SubTopBar(
-            title = "口味偏好",
-            subtitle = "只记录在本机、随身份码导出；日推按这里的偏好本地排序——接口不给节奏/旋律/人声数据，用时长、关键词与语种近似判断",
-            onClose = { shell.handleBack() },
-        )
+        SubTopBar(title = "口味偏好", onClose = { shell.handleBack() })
 
         // ---- Scroll → content VBox（原版 separation 12px → 4.8dp）----
         Column(
             modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(4.8.dp),
         ) {
+            Text(
+                text = "只记录在本机、随身份码导出；日推按这里的偏好本地排序——接口不给节奏/旋律/人声数据，用时长、关键词与语种近似判断",
+                color = c.textDim,
+                fontSize = Typo.META.sp,
+            )
+
             // ---- 三个权重滑杆（`TasteScreen.gd:18-20`）----
             TasteSliderRow(
                 kind = "rhythm",
@@ -138,8 +158,18 @@ fun TasteScreen() {
             TasteSliderRow(
                 kind = "vocal",
                 title = "人声",
-                hint = "纯器乐、伴奏、卡拉OK 会往后排",
+                hint = "高值偏好有人声的歌曲，低值偏好器乐与伴奏",
                 rev = rev,
+            )
+            TasteNote(
+                title = "偏好快捷方案",
+                hint = "先选一个方向，再用连续滑块细调；应用方案只会替换这三项权重",
+            )
+            TastePresetFlow(rev)
+            TasteRow(
+                title = "恢复默认权重",
+                hint = "仅将节奏感、旋律性、人声恢复为 50，不会删除标签和语种偏好",
+                onClick = { prefs.resetTasteWeights() },
             )
 
             // ---- 自定义口味标签（`:22-32`）----
@@ -192,9 +222,9 @@ fun TasteScreen() {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SubTopBar(title: String, subtitle: String, onClose: () -> Unit) {
+private fun SubTopBar(title: String, onClose: () -> Unit) {
     val c = PullTheme.colors
-    // 原版 TopBar 就是一个 HBox(separation 20px→8dp)，和副标题一起在 content VBox **外面**。
+    // 标题留在顶部，较长的说明放进下方滚动区，不占掉窄屏可读区域。
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -219,7 +249,6 @@ private fun SubTopBar(title: String, subtitle: String, onClose: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(text = subtitle, color = c.textDim, fontSize = Typo.META.sp)
     }
 }
 
@@ -280,19 +309,19 @@ private fun TasteRow(title: String, hint: String, onClick: () -> Unit) {
 /**
  * 权重滑杆行（原版 `_make_slider_row`，`TasteScreen.gd:57-112`）。
  *
- * 原版是一行 **HBox(separation 24px→9.6dp) 三格**：`[VBox 标题+说明（EXPAND_FILL，垂直居中）]`
- * `[HSlider 340×56px → 136×22.4dp，垂直居中]` `[数值 Label 76px→30.4dp 宽、右对齐、FONT_SUB/ACCENT]`。
- * 数值必须在滑杆**旁边**而不是上面，且占固定宽度 —— 否则拖动时数字位数一变，滑杆会左右跳。
- * 滑杆 0..100 / step 5 ⇒ 中间 19 个刻度。
+ * 宽屏使用 **HBox 三格**：`[标题+说明] [滑杆] [固定宽度数值]`；窄屏或大字体模式切成纵向，
+ * 把标题与说明放在滑杆上方。数值列固定宽度，避免位数变化时滑杆左右跳动。
+ * 滑杆 0..100 使用 Material3 的连续模式（`steps = 0`），拖动时不会被吸附到看不见的刻度。
+ * 滑杆语义节点包含维度名称、说明和实时百分比，读屏用户可辨认正在调整的偏好。
  *
- * 本地 `Float` 是为了拖动跟手：`setWeight` 每次写盘都会让 `rev` 自增，
- * 如果直接拿持久化值当 `value` 会有一次「回弹」。只有外部改动（导入身份码）
- * 落差够大时才把本地值拉回来同步。
+ * 本地 `Float` 是为了拖动跟手：拖动过程中只更新画面，松手时才写入偏好，避免连续拖动产生
+ * 大量 DataStore 写入。只有外部改动（导入身份码）落差够大时才把本地值拉回来同步。
  */
 @Composable
 private fun TasteSliderRow(kind: String, title: String, hint: String, rev: Int) {
     val c = PullTheme.colors
     val prefs = LocalApp.current.preferences
+    val fontScale = LocalDensity.current.fontScale
 
     var local by remember { mutableFloatStateOf(prefs.weight(kind).toFloat()) }
     LaunchedEffect(rev) {
@@ -300,51 +329,138 @@ private fun TasteSliderRow(kind: String, title: String, hint: String, rev: Int) 
         if (abs(stored - local) > 2f) local = stored
     }
 
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(c.card)
             .border(1.dp, c.line, pullShape(Dims.RADIUS_SMALL))
-            // MarginContainer：左右 34px→13.6dp、上下 22px→8.8dp。
             .padding(horizontal = 13.6.dp, vertical = 8.8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        // row separation 24px → 9.6dp
-        horizontalArrangement = Arrangement.spacedBy(9.6.dp),
     ) {
-        // box：EXPAND_FILL + SHRINK_CENTER，内部 separation 4px → 1.6dp
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(1.6.dp),
-        ) {
-            Text(text = title, color = c.text, fontSize = Typo.BODY.sp)
-            Text(text = hint, color = c.textDim, fontSize = Typo.META.sp)
+        val compact = maxWidth < 400.dp || fontScale >= 1.3f
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                TasteSliderLabel(title, hint, Modifier.testTag("taste-slider-label-$kind"))
+                TasteSliderControl(
+                    kind = kind,
+                    title = title,
+                    hint = hint,
+                    value = local,
+                    onValueChange = { local = it },
+                    onValueChangeFinished = { prefs.setWeight(kind, local.roundToInt()) },
+                    showValue = true,
+                )
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.6.dp),
+            ) {
+                TasteSliderLabel(
+                    title, hint,
+                    modifier = Modifier.weight(1f).testTag("taste-slider-label-$kind"),
+                )
+                TasteSliderControl(
+                    kind = kind,
+                    title = title,
+                    hint = hint,
+                    value = local,
+                    onValueChange = { local = it },
+                    onValueChangeFinished = { prefs.setWeight(kind, local.roundToInt()) },
+                    modifier = Modifier.weight(1f),
+                    showValue = false,
+                )
+                Text(
+                    text = "%d".format(local.roundToInt()),
+                    color = c.accentHi,
+                    fontSize = Typo.SUB.sp,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(30.4.dp),
+                )
+            }
         }
-        Slider(
-            value = local,
-            onValueChange = { v ->
-                local = v
-                prefs.setWeight(kind, v.toInt())
-            },
-            valueRange = 0f..100f,
-            // 0..100 每 5 一档 ⇒ 中间有 19 个刻度。
-            steps = 19,
-            // 原版 custom_minimum_size = Vector2(340, 56) → 136×22.4dp。
-            modifier = Modifier.width(136.dp),
-            colors = SliderDefaults.colors(
-                thumbColor = c.accent,
-                activeTrackColor = c.accent,
-                inactiveTrackColor = c.track,
-            ),
-        )
-        // value：custom_minimum_size = Vector2(76, 0) → 30.4dp 宽，HORIZONTAL_ALIGNMENT_RIGHT。
-        Text(
-            text = "%d".format(local.toInt()),
-            color = c.accent,
-            fontSize = Typo.SUB.sp,
-            textAlign = TextAlign.End,
-            modifier = Modifier.width(30.4.dp),
-        )
+    }
+}
+
+@Composable
+private fun TasteSliderLabel(title: String, hint: String, modifier: Modifier = Modifier) {
+    val c = PullTheme.colors
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(1.6.dp)) {
+        Text(text = title, color = c.text, fontSize = Typo.BODY.sp)
+        Text(text = hint, color = c.textDim, fontSize = Typo.META.sp)
+    }
+}
+
+@Composable
+private fun TasteSliderControl(
+    kind: String,
+    title: String,
+    hint: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+    showValue: Boolean,
+) {
+    val c = PullTheme.colors
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            PullSlider(
+                value = value,
+                onValueChange = onValueChange,
+                onValueChangeFinished = onValueChangeFinished,
+                valueRange = 0f..100f,
+                steps = 0,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp)
+                    .semantics {
+                        contentDescription = "$title，$hint"
+                        stateDescription = "${value.roundToInt()}%"
+                    }
+                    .testTag("taste-slider-$kind"),
+            )
+            if (showValue) {
+                Text(
+                    text = "%d".format(value.roundToInt()),
+                    color = c.accentHi,
+                    fontSize = Typo.SUB.sp,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(30.4.dp),
+                )
+            }
+        }
+        val endpoints = when (kind) {
+            "rhythm" -> "舒缓  ·  中性  ·  强节奏"
+            "melody" -> "轻快  ·  中性  ·  旋律优先"
+            else -> "偏器乐  ·  中性  ·  偏人声"
+        }
+        Text(text = endpoints, color = c.textDim, fontSize = Typo.META.sp)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TastePresetFlow(rev: Int) {
+    val prefs = LocalApp.current.preferences
+    val current = remember(rev) { prefs.weights() }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(4.8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.8.dp),
+    ) {
+        TasteModel.PRESETS.forEach { preset ->
+            val selected = current == preset.weights
+            Chip(
+                text = preset.label,
+                active = selected,
+                onClick = { prefs.setWeights(preset.weights) },
+                role = Role.RadioButton,
+            )
+        }
     }
 }
 
@@ -377,14 +493,23 @@ private fun TagFlow(rev: Int) {
         verticalArrangement = Arrangement.spacedBy(4.8.dp),
     ) {
         tags.forEach { tag ->
-            // chip 文本按原版：`"%s  ×" % key`（key 后两个空格 + ×）。点一下即删。
-            Chip(
-                text = "$tag  ×",
-                active = true,
+            // Chip 主体显示标签，关闭图标作为独立的可读删除提示。
+            AssistChip(
                 onClick = {
                     prefs.removeTag(tag)
                     status = "已删除「$tag」"
                 },
+                label = { Text(tag, fontSize = Typo.SUB.sp) },
+                trailingIcon = {
+                    IconAsset(
+                        name = "close",
+                        color = c.textDim,
+                        modifier = Modifier.size(18.dp).semantics {
+                            contentDescription = "删除口味标签：$tag"
+                        },
+                    )
+                },
+                modifier = Modifier.heightIn(min = 48.dp),
             )
         }
     }
@@ -418,22 +543,33 @@ private fun LanguageFlow(rev: Int) {
 }
 
 /**
- * 通用小胶囊（原版 `_make_chip`，`:333-344`）：选中＝`ACCENT` 实底 + `BG` 字色，
+ * 通用小胶囊（原版 `_make_chip`，`:333-344`）：选中＝`ACCENT` 实底 + `ON_ACCENT` 字色，
  * 未选＝`SURFACE_HI` + `TEXT_DIM` 字色；两者都是 `RADIUS_SMALL` 圆角矩形、**不是胶囊**，
- * 内边距取 `panel_box(..., 30)` 的 30px → 12dp。
+ * 内边距取 `panel_box(..., 30)` 的 30px → 12dp。调用方按用途提供单选、勾选或删除按钮语义。
  */
 @Composable
-private fun Chip(text: String, active: Boolean, onClick: () -> Unit) {
-    val c = PullTheme.colors
-    Text(
-        text = text,
-        color = if (active) c.bg else c.textDim,
-        fontSize = Typo.SUB.sp,
+private fun Chip(
+    text: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    role: Role? = null,
+) {
+    FilterChip(
+        selected = active,
+        onClick = onClick,
+        label = {
+            Text(
+                text = text,
+                fontSize = Typo.SUB.sp,
+                modifier = Modifier,
+            )
+        },
         modifier = Modifier
-            .clip(pullShape(Dims.RADIUS_SMALL))
-            .background(if (active) c.accent else c.surfaceHi)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+            .heightIn(min = 48.dp)
+            .then(if (role != null) Modifier.semantics {
+                this.role = role
+                selected = active
+            } else Modifier)
     )
 }
 
@@ -479,7 +615,7 @@ private fun TagInputPanel(onCollapse: () -> Unit) {
         }
         Text(
             text = status,
-            color = if (statusAccent) c.accent else c.textDim,
+            color = if (statusAccent) c.accentHi else c.textDim,
             fontSize = Typo.META.sp,
         )
     }
@@ -541,7 +677,7 @@ private fun CodeCopyRow() {
         if (status.isNotEmpty()) {
             Text(
                 text = status,
-                color = if (statusAccent) c.accent else c.textDim,
+                color = if (statusAccent) c.accentHi else c.textDim,
                 fontSize = Typo.META.sp,
             )
         }
@@ -553,6 +689,7 @@ private fun CodeCopyRow() {
                 imeAction = ImeAction.Done,
                 onSubmit = {},
                 selectAllOnStart = true,
+                readOnly = true,
             )
         }
     }
@@ -574,6 +711,18 @@ private fun CodeImportPanel(onCollapse: () -> Unit) {
     var text by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("粘贴身份码后点「导入」") }
     var statusAccent by remember { mutableStateOf(false) }
+    val submitImport = {
+        // 原版 `_do_import`（`TasteScreen.gd:218-225`）不清输入框，只更新状态。
+        // 键盘「完成」和可见按钮共用同一提交动作，避免两种提交方式行为不一致。
+        val reason = prefs.importCode(text)
+        if (reason.isEmpty()) {
+            status = "导入成功，偏好已更新"
+            statusAccent = true
+        } else {
+            status = "导入失败：$reason"
+            statusAccent = false
+        }
+    }
 
     PanelCard {
         TasteField(
@@ -581,26 +730,16 @@ private fun CodeImportPanel(onCollapse: () -> Unit) {
             onValueChange = { text = it },
             placeholder = "把身份码粘贴到这里",
             imeAction = ImeAction.Done,
-            onSubmit = {},
+            onSubmit = submitImport,
+            modifier = Modifier.testTag("taste-identity-code-field"),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(5.6.dp)) {
-            PanelButton(text = "导入", primary = true, onClick = {
-                // 原版 `_do_import`（`TasteScreen.gd:218-225`）是**不清输入框**的：
-                // 只改状态文案。这里照做，不清 text —— 用户可能想再看一眼刚贴的码。
-                val reason = prefs.importCode(text)
-                if (reason.isEmpty()) {
-                    status = "导入成功，偏好已更新"
-                    statusAccent = true
-                } else {
-                    status = "导入失败：$reason"
-                    statusAccent = false
-                }
-            })
+            PanelButton(text = "导入", primary = true, onClick = submitImport)
             PanelButton(text = "收起", primary = false, onClick = onCollapse)
         }
         Text(
             text = status,
-            color = if (statusAccent) c.accent else c.textDim,
+            color = if (statusAccent) c.accentHi else c.textDim,
             fontSize = Typo.META.sp,
         )
     }
@@ -633,6 +772,7 @@ private fun TasteField(
     placeholder: String,
     imeAction: ImeAction,
     onSubmit: () -> Unit,
+    modifier: Modifier = Modifier,
     /**
      * 进场即全选（原版 `_code_input.select_all()`，`TasteScreen.gd:189`）。
      *
@@ -640,9 +780,8 @@ private fun TasteField(
      * 让用户按系统的「复制」手动带走（原版 `_do_copy` 失败分支就是这么退回的，`:213-215`）。
      */
     selectAllOnStart: Boolean = false,
+    readOnly: Boolean = false,
 ) {
-    val c = PullTheme.colors
-    val shape = RoundedCornerShape(Dims.RADIUS_SMALL.dp)
     val focusRequester = remember { FocusRequester() }
     // 文本仍以外部传入的 value 为准（长度上限之类的拦截在调用方），这里只额外记住光标/选区。
     // 必须把光标夹回文本长度内：调用方可能拒绝这次输入（如标签超过 16 字），
@@ -660,38 +799,28 @@ private fun TasteField(
             selection = TextRange(0, value.length)
         }
     }
-    BasicTextField(
+    OutlinedTextField(
         value = TextFieldValue(text = value, selection = safeSelection),
         onValueChange = {
             selection = it.selection
             onValueChange(it.text)
         },
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 56.dp)
             .then(if (selectAllOnStart) Modifier.focusRequester(focusRequester) else Modifier),
         singleLine = true,
-        textStyle = TextStyle(color = c.text, fontSize = Typo.BODY.sp),
-        cursorBrush = SolidColor(c.accent),
+        readOnly = readOnly,
+        textStyle = TextStyle(fontSize = Typo.BODY.sp),
         keyboardOptions = KeyboardOptions(imeAction = imeAction),
         keyboardActions = KeyboardActions(onDone = { onSubmit() }, onGo = { onSubmit() }),
-        decorationBox = { inner ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 38.4.dp)
-                    .clip(shape)
-                    .background(c.surface)
-                    .border(1.dp, c.line, shape)
-                    // LineEdit 的 field_box 内边距 34/34/20/20px（`AppTheme.gd:655-658`）→ 13.6/8dp。
-                    .padding(horizontal = 13.6.dp, vertical = 8.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (value.isEmpty()) {
-                    Text(placeholder, color = c.textDim, fontSize = Typo.BODY.sp)
-                }
-                inner()
-            }
-        },
+        placeholder = { Text(placeholder, fontSize = Typo.BODY.sp) },
+        shape = MaterialTheme.shapes.small,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+            cursorColor = MaterialTheme.colorScheme.primary,
+        ),
     )
 }
 
@@ -702,18 +831,16 @@ private fun TasteField(
  */
 @Composable
 private fun PanelButton(text: String, primary: Boolean, onClick: () -> Unit) {
-    val c = PullTheme.colors
-    Text(
-        text = text,
-        color = if (primary) c.onAccent else c.textDim,
-        fontSize = Typo.SUB.sp,
-        modifier = Modifier
-            .heightIn(min = 35.2.dp)
-            .clip(pullShape(Dims.RADIUS_SMALL))
-            .background(if (primary) c.accent else c.surfaceHi)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.2.dp),
-    )
+    val modifier = Modifier.heightIn(min = 48.dp)
+    if (primary) {
+        Button(onClick = onClick, modifier = modifier) {
+            Text(text = text, fontSize = Typo.SUB.sp)
+        }
+    } else {
+        OutlinedButton(onClick = onClick, modifier = modifier) {
+            Text(text = text, fontSize = Typo.SUB.sp)
+        }
+    }
 }
 
 /**

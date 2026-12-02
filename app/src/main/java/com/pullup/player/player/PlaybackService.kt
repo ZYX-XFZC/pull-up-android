@@ -23,6 +23,7 @@ import com.pullup.player.R
  * 所以通知栏里只有一条死通知，系统媒体控制中心（锁屏控件、蓝牙面板、Android 13+ 的
  * 媒体播放器卡片）里**看不到 Pull Up**。这里换用 MediaSessionService 把两者一次补齐。
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null

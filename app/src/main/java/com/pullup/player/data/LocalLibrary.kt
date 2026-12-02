@@ -10,7 +10,7 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * 本地曲库：把 mp3/ogg/wav **拷进应用私有目录**（原文件随后可以搬走），
+ * 本地曲库：把 mp3/ogg/wav/flac **拷进应用私有目录**（原文件随后可以搬走），
  * 并以负 id 的普通歌曲形式暴露给上层。
  *
  * 移植自 Godot 版 scripts/LocalLibrary.gd（目录 user://music，索引 user://local_library.cfg）。
@@ -25,7 +25,7 @@ class LocalLibrary(private val context: Context) {
         const val ID_BASE = -100_000L
         const val ID_SPAN = 90_000L
 
-        val EXTENSIONS = listOf("mp3", "ogg", "wav")
+        val EXTENSIONS = listOf("mp3", "ogg", "wav", "flac")
     }
 
     private val musicDir: File = File(context.applicationContext.filesDir, DIR)
@@ -59,6 +59,7 @@ class LocalLibrary(private val context: Context) {
         var imported = 0
         val skipped = mutableListOf<String>()
         val failed = mutableListOf<String>()
+        val unsupported = mutableListOf<String>()
 
         paths.forEach { raw ->
             val src = File(raw)
@@ -69,6 +70,7 @@ class LocalLibrary(private val context: Context) {
             }
             if (src.extension.lowercase() !in EXTENSIONS) {
                 failed.add(name)
+                unsupported.add(name)
                 return@forEach
             }
             val target = File(musicDir, name)
@@ -80,11 +82,16 @@ class LocalLibrary(private val context: Context) {
                 src.inputStream().use { input -> target.outputStream().use { out -> input.copyTo(out) } }
                 true
             }.getOrDefault(false)
-            if (ok) imported++ else failed.add(name)
+            if (ok) {
+                imported++
+            } else {
+                target.takeIf { it.exists() }?.delete()
+                failed.add(name)
+            }
         }
 
         if (imported > 0) refresh()
-        return ImportResult(imported, skipped, failed)
+        return ImportResult(imported, skipped, failed, unsupported)
     }
 
     /**
@@ -99,6 +106,7 @@ class LocalLibrary(private val context: Context) {
         var imported = 0
         val skipped = mutableListOf<String>()
         val failed = mutableListOf<String>()
+        val unsupported = mutableListOf<String>()
         val resolver = context.applicationContext.contentResolver
 
         uris.forEach { uri ->
@@ -109,6 +117,7 @@ class LocalLibrary(private val context: Context) {
             }
             if (name.substringAfterLast('.', "").lowercase() !in EXTENSIONS) {
                 failed.add(name)
+                unsupported.add(name)
                 return@forEach
             }
             val target = File(musicDir, name)
@@ -132,7 +141,7 @@ class LocalLibrary(private val context: Context) {
         }
 
         if (imported > 0) refresh()
-        return ImportResult(imported, skipped, failed)
+        return ImportResult(imported, skipped, failed, unsupported)
     }
 
     /** 查 SAF 文档的展示名。查不到返回 null（调用方会退回 URI 末段）。 */
@@ -143,12 +152,27 @@ class LocalLibrary(private val context: Context) {
             }
         }.getOrNull()
 
-    /** 删掉一首本地曲目（连文件一起）。 */
-    fun removeTrack(id: Long) {
-        val track = _tracks.value.firstOrNull { it.id == id } ?: return
-        if (track.path.isNotEmpty()) File(track.path).takeIf { it.exists() }?.delete()
+    /**
+     * 删除一首本地曲目（连文件一起）。旧调用只传负 id 时，遇到哈希碰撞会拒绝删除，
+     * 避免误删另一首文件；新调用应优先传完整 [Track]。
+     */
+    fun removeTrack(id: Long): Boolean =
+        _tracks.value.filter { it.id == id }.singleOrNull()?.let(::removeTrack) == true
+
+    fun removeTrack(track: Track): Boolean {
+        val current = _tracks.value.firstOrNull { it.playbackKey == track.playbackKey } ?: return false
+        val path = File(current.path)
+        if (!isManagedPath(path) || !path.exists()) return false
+        if (!path.delete()) return false
         refresh()
+        return true
     }
+
+    private fun isManagedPath(path: File): Boolean = runCatching {
+        val root = musicDir.canonicalFile
+        val candidate = path.canonicalFile
+        candidate.parentFile == root
+    }.getOrDefault(false)
 
     /** 清空整个本地库。 */
     fun clear() {
@@ -216,4 +240,6 @@ data class ImportResult(
     val imported: Int,
     val skipped: List<String>,
     val failed: List<String>,
+    /** 扩展名不在支持列表中的条目；同时保留在 [failed]，兼容旧调用方。 */
+    val unsupported: List<String> = emptyList(),
 )

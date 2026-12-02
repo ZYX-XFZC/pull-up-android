@@ -1,0 +1,48 @@
+# Replace the domain and certificate paths. Include this server block from nginx.
+# The matching limit_req_zone directive must be loaded in http {}.
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name music-api.example.com;
+    return 301 https://music-api.example.com$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    ssl_certificate     /etc/letsencrypt/live/music-api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music-api.example.com/privkey.pem;
+    return 444;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name music-api.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/music-api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music-api.example.com/privkey.pem;
+
+    location = /meting/ {
+        limit_req zone=meting_search burst=10 nodelay;
+        limit_req_status 429;
+        access_log off;
+
+        proxy_pass http://127.0.0.1:18081/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+    }
+
+    location / {
+        return 404;
+    }
+}

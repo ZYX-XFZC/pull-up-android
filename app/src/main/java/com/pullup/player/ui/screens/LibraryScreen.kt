@@ -3,6 +3,7 @@ package com.pullup.player.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,8 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.TextUnit
@@ -35,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pullup.player.data.AppContainer
 import com.pullup.player.data.ImportResult
+import com.pullup.player.data.FavoriteCoverRefresher
 import com.pullup.player.data.Track
 import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
@@ -46,6 +53,7 @@ import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.pullShape
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -55,8 +63,8 @@ import kotlinx.coroutines.withContext
 // 这些值在原版里是本页自己的常量，`Dims` / `Typo` 中没有对应令牌，
 // 按 `NavBar.kt` / `PasswordOverlay.kt` 的既有先例在本文件内定义并注明出处。
 
-/** 切换 Tab 的最小高度：`TAB_HEIGHT = 92.0`（`LibraryScreen.gd:15`）⇒ 37dp。 */
-private const val TAB_HEIGHT_DP = 37
+/** 切换 Tab 的最小高度：Android 触控目标至少 48dp。 */
+private const val TAB_HEIGHT_DP = 48
 
 /** `Tabs` 容器间距 16px（`LibraryScreen.gd:70`）⇒ 6dp。 */
 private const val TAB_GAP_DP = 6
@@ -78,26 +86,26 @@ private const val LIST_GAP_DP = 2
 
 /** 空态几何（间距 18px / 按钮高 96px / 图标盘 180px）已收进 `ui.components.EmptyState`。 */
 
-/** 段头小按钮的最小高度：`清空`（最近播放）70px ⇒ 28dp（`LibraryScreen.gd:206`）；
- *  `导入` / `清空`（本地音乐）84px ⇒ 34dp（`LibraryScreen.gd:273,281`）。 */
-private const val SMALL_BUTTON_HEIGHT_DP = 28
-private const val HEADER_BUTTON_HEIGHT_DP = 34
+/** 音乐库列表控制按钮的最小触控高度。 */
+private const val SMALL_BUTTON_HEIGHT_DP = 48
+private const val HEADER_BUTTON_HEIGHT_DP = 48
 
 /** 主题默认按钮的内边距 30 / 18px（`AppTheme.gd:627-630`）⇒ 12 / 7dp。 */
 private const val HEADER_BUTTON_PAD_H_DP = 12
 private const val HEADER_BUTTON_PAD_V_DP = 7
 
-/** 两个 Tab 的下标，对应原版 `enum Tab { RECENT, LOCAL }`（`LibraryScreen.gd:13`）。 */
-private const val TAB_RECENT = 0
-private const val TAB_LOCAL = 1
+/** 音乐库的三个常用入口。收藏默认展示，最近播放与本地音乐仍可直接切换。 */
+private const val TAB_FAVORITES = 0
+private const val TAB_RECENT = 1
+private const val TAB_LOCAL = 2
 
 /**
  * 音乐库（Tab 页，`page = 2`）。移植自 Godot 版 `scripts/ui/LibraryScreen.gd`。
  *
- * 版式与原版一致：eyebrow `LIBRARY` + 大标题 `音乐库` + **两枚等宽切换 Tab**
- * （`最近播放` / `本地音乐`，最小高 92px = 37dp），Tab 下方才是列表滚动区。
- * 「我的收藏」**不在本页**：原版把那一块改成了这里的「最近播放」（数据来自 `History`），
- * 收藏本身只留在首页的「我的歌单」架里（`LibraryScreen.gd:6-7`）。
+ * 保留音乐库标题和等宽筛选标签；标签使用胶囊轮廓，
+ * 选中态以品牌强调色填充，并放入 selectable group 让读屏器识别为一组 Tab。
+ * 收藏设为默认入口，并与「最近播放 / 本地音乐」并列，
+ * 让已保存的歌曲在打开音乐库后立即可见。
  *
  * 与原版的差异（有意为之）：
  * - 原版「导入」走 `FileDialog`（桌面文件对话框）。Android 上没有该 API，
@@ -117,26 +125,49 @@ fun LibraryScreen() {
     val c = PullTheme.colors
 
     val history by app.history.entries.collectAsStateWithLifecycle()
+    val favorites by app.favorites.songs.collectAsStateWithLifecycle()
     val local by app.localLibrary.tracks.collectAsStateWithLifecycle()
-    // 在播那首的 id：用来给列表里对应的行加强调色。
+    // 在播那首的身份键：本地文件的旧数字 id 可能碰撞，路径可准确定位当前行。
     val current by app.playback.current.collectAsStateWithLifecycle()
 
-    // 当前 Tab（原版 `current_tab`，默认落在「最近播放」，`LibraryScreen.gd:17`）。
-    var tab by remember { mutableIntStateOf(TAB_RECENT) }
+    // 收藏的封面若在搜索补全完成前就被保存，这里自动从歌曲详情重新补一次并落盘。
+    // 失败请求在本次页面生命周期内只尝试一次，避免 StateFlow 更新触发请求风暴。
+    val coverRefresher = remember(app) { FavoriteCoverRefresher(app.favorites, app.api::enrich) }
+    val missingCoverKeys = favorites
+        .filter { !it.local && it.hasRemoteIdentity && it.cover.isBlank() }
+        .map { it.playbackKey }
+    LaunchedEffect(missingCoverKeys) {
+        if (missingCoverKeys.isNotEmpty()) coverRefresher.refreshMissingCovers()
+    }
+
+    // 收藏是音乐库默认页；历史和本地文件仍保留为并列入口。
+    var tab by remember { mutableIntStateOf(TAB_FAVORITES) }
 
     val scope = rememberCoroutineScope()
     var importMessage by remember { mutableStateOf<String?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var confirmClearLocal by remember { mutableStateOf(false) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
 
     // SAF 多选。返回的 content:// URI 交给曲库流式拷贝（内部在 IO 线程上做）。
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (uris.isEmpty() || importing) return@rememberLauncherForActivityResult
+        importing = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) { app.localLibrary.importFromUris(uris) }
-            importMessage = buildImportMessage(result)
-            // 导入完强制切到「本地音乐」，让用户立刻看到刚进来的文件（`LibraryScreen.gd:326-327`）。
-            tab = TAB_LOCAL
+            try {
+                val result = withContext(Dispatchers.IO) { app.localLibrary.importFromUris(uris) }
+                importMessage = buildImportMessage(result)
+                // 导入完切到本地音乐，让用户看到刚导入的文件。
+                tab = TAB_LOCAL
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                importMessage = "导入失败，请重试"
+            } finally {
+                importing = false
+            }
         }
     }
 
@@ -149,8 +180,9 @@ fun LibraryScreen() {
     }
 
     val recentSongs = app.blacklist.filterSongs(history.map { it.song })
+    val favoriteSongs = app.blacklist.filterSongs(favorites)
     val localSongs = app.blacklist.filterSongs(local)
-    val currentId = current?.id
+    val currentKey = current?.playbackKey
 
     Column(
         modifier = Modifier
@@ -162,7 +194,6 @@ fun LibraryScreen() {
             ),
         verticalArrangement = Arrangement.spacedBy(CONTENT_GAP_DP.dp),
     ) {
-        Text(text = "LIBRARY", color = c.textDim, fontSize = Typo.EYEBROW.sp)
         Text(
             text = "音乐库",
             color = c.text,
@@ -170,12 +201,15 @@ fun LibraryScreen() {
             fontWeight = FontWeight.SemiBold,
         )
 
-        // ---- Tabs：两枚等宽按钮，互斥切换 ----------------------------------
+        // ---- Tabs：三枚等宽胶囊按钮，收藏默认选中 ----------------------------
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(TAB_GAP_DP.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            LibraryTab("我的收藏", active = tab == TAB_FAVORITES, modifier = Modifier.weight(1f)) {
+                tab = TAB_FAVORITES
+            }
             LibraryTab("最近播放", active = tab == TAB_RECENT, modifier = Modifier.weight(1f)) {
                 tab = TAB_RECENT
             }
@@ -191,18 +225,26 @@ fun LibraryScreen() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(LIST_GAP_DP.dp),
         ) {
-            if (tab == TAB_RECENT) {
-                RecentSection(recentSongs, currentId, app, shell)
-            } else {
-                LocalSection(
+            when (tab) {
+                TAB_FAVORITES -> FavoriteSection(favoriteSongs, currentKey, app, shell)
+                TAB_RECENT -> RecentSection(
+                    songs = recentSongs,
+                    currentKey = currentKey,
+                    app = app,
+                    shell = shell,
+                    onClear = { confirmClearHistory = true },
+                )
+                else -> LocalSection(
                     // 计数用整库原始条数（原版是 `LocalLibrary.count()`，`LibraryScreen.gd:265`），
                     // 与下面这份过了黑名单的列表不是同一个数：黑名单只挡显示，不改计数。
                     rawCount = app.localLibrary.count(),
                     songs = localSongs,
-                    currentId = currentId,
+                    currentKey = currentKey,
                     app = app,
                     shell = shell,
-                    onImport = { picker.launch(AUDIO_MIME_TYPES) },
+                    importing = importing,
+                    onImport = { if (!importing) picker.launch(AUDIO_MIME_TYPES) },
+                    onClear = { if (!importing && local.isNotEmpty()) confirmClearLocal = true },
                 )
             }
         }
@@ -220,13 +262,78 @@ fun LibraryScreen() {
             )
         }
     }
+
+    if (confirmClearLocal) {
+        AlertDialog(
+            onDismissRequest = { confirmClearLocal = false },
+            shape = pullShape(Dims.RADIUS),
+            containerColor = c.bg,
+            titleContentColor = c.text,
+            textContentColor = c.textDim,
+            title = { Text("清空本地音乐？", color = c.text) },
+            text = {
+                Text(
+                    "将删除应用内的 ${local.size} 首导入副本，此操作无法撤销。\n原始音乐文件不会受到影响。",
+                    color = c.textDim,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearLocal = false }) {
+                    Text("取消", color = c.text)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !importing && local.isNotEmpty(),
+                    onClick = {
+                        if (!importing && local.isNotEmpty()) {
+                            app.localLibrary.clear()
+                            importMessage = "已清空本地音乐，原始文件未受影响"
+                        }
+                        confirmClearLocal = false
+                    },
+                ) {
+                    Text("删除导入副本", color = if (importing || local.isEmpty()) c.textDim else c.accentHi)
+                }
+            },
+        )
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            shape = pullShape(Dims.RADIUS),
+            containerColor = c.bg,
+            titleContentColor = c.text,
+            textContentColor = c.textDim,
+            title = { Text("清空最近播放？", color = c.text) },
+            text = {
+                Text("将清除最近播放记录。收藏和本地音乐不会受到影响。", color = c.textDim)
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) {
+                    Text("取消", color = c.text)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        app.history.clear()
+                        confirmClearHistory = false
+                        importMessage = "已清空最近播放记录"
+                    },
+                ) {
+                    Text("清空记录", color = c.accentHi)
+                }
+            },
+        )
+    }
 }
 
 /**
  * 切换 Tab。原版 `_make_tab()` + `_style_tab()`（`LibraryScreen.gd:121-133, 153-169`）：
- * 等宽（`SIZE_EXPAND_FILL`）、最小高 `TAB_HEIGHT = 92px`、选中是 `ACCENT` 实底 +
- * `ON_ACCENT` 字色，未选中是 `SURFACE` 实底 + `TEXT_DIM` 字色；两者都**只有填充、
- * 没有描边**，字号走主题默认的 `FONT_BODY`（`AppTheme.gd:578-581, 607`）。
+ * 等宽按钮、至少 48dp 触控高度；使用圆润胶囊轮廓和细边框，选中态以 `ACCENT` 填充，
+ * 延续 Godot 参考图的筛选胶囊，同时维持足够的触控区域。
  */
 @Composable
 private fun LibraryTab(
@@ -239,9 +346,10 @@ private fun LibraryTab(
     Box(
         modifier = modifier
             .heightIn(min = TAB_HEIGHT_DP.dp)
-            .clip(pullShape(Dims.RADIUS_SMALL))
+            .clip(pullShape(Dims.RADIUS_PILL))
             .background(if (active) c.accent else c.surface)
-            .clickable(onClick = onClick)
+            .then(if (active) Modifier else Modifier.border(1.dp, c.line, pullShape(Dims.RADIUS_PILL)))
+            .selectable(selected = active, role = Role.Tab, onClick = onClick)
             .padding(horizontal = TAB_PAD_H_DP.dp, vertical = TAB_PAD_V_DP.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -264,6 +372,7 @@ private fun HeaderButton(
     fontSize: TextUnit,
     color: Color,
     minHeightDp: Int,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val c = PullTheme.colors
@@ -272,11 +381,11 @@ private fun HeaderButton(
             .heightIn(min = minHeightDp.dp)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(c.surface)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = HEADER_BUTTON_PAD_H_DP.dp, vertical = HEADER_BUTTON_PAD_V_DP.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = color, fontSize = fontSize)
+        Text(text = text, color = if (enabled) color else color.copy(alpha = 0.5f), fontSize = fontSize)
     }
 }
 
@@ -287,9 +396,10 @@ private fun HeaderButton(
 @Composable
 private fun RecentSection(
     songs: List<Track>,
-    currentId: Long?,
+    currentKey: String?,
     app: AppContainer,
     shell: Shell,
+    onClear: () -> Unit,
 ) {
     val c = PullTheme.colors
     Column(
@@ -314,14 +424,14 @@ private fun RecentSection(
                         fontSize = Typo.META.sp,
                         color = c.textDim,
                         minHeightDp = SMALL_BUTTON_HEIGHT_DP,
-                        onClick = { app.history.clear() },
+                        onClick = onClear,
                     )
                 },
             )
             songs.forEach { song ->
                 SongRow(
                     track = song,
-                    playing = currentId != null && song.id == currentId,
+                    playing = currentKey != null && song.playbackKey == currentKey,
                     onClick = {
                         // 先起播再开播放页：原版也是这个顺序（`LibraryScreen.gd:235-240`）。
                         app.playback.playSong(song, songs)
@@ -329,6 +439,60 @@ private fun RecentSection(
                     },
                     onLongClick = { shell.showSongActions(song) },
                     // 用户 m05292 项⑥：每行右侧的「+」→ 播放列表选择器 → 加进去并按当前播放模式起播。
+                    onAdd = { shell.addToQueue(song) },
+                )
+            }
+        }
+    }
+}
+
+/** 收藏歌曲在音乐库内直接可见、可播放，也可从歌曲菜单取消收藏。 */
+@Composable
+private fun FavoriteSection(
+    songs: List<Track>,
+    currentKey: String?,
+    app: AppContainer,
+    shell: Shell,
+) {
+    val c = PullTheme.colors
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(LIST_GAP_DP.dp),
+    ) {
+        if (songs.isEmpty()) {
+            EmptyState(
+                icon = "heart",
+                title = "还没有收藏的歌曲",
+                hint = "喜欢的歌曲会出现在这里",
+                actionText = "搜索歌曲",
+                onAction = { shell.goSearch() },
+            )
+        } else {
+            SectionHeader(
+                title = "我的收藏",
+                hint = "${songs.size} 首",
+                trailing = {
+                    HeaderButton(
+                        text = "全部播放",
+                        fontSize = Typo.META.sp,
+                        color = c.accentHi,
+                        minHeightDp = HEADER_BUTTON_HEIGHT_DP,
+                        onClick = {
+                            app.playback.playSong(songs.first(), songs)
+                            shell.openPlayer()
+                        },
+                    )
+                },
+            )
+            songs.forEach { song ->
+                SongRow(
+                    track = song,
+                    playing = currentKey != null && song.playbackKey == currentKey,
+                    onClick = {
+                        app.playback.playSong(song, songs)
+                        shell.openPlayer()
+                    },
+                    onLongClick = { shell.showSongActions(song) },
                     onAdd = { shell.addToQueue(song) },
                 )
             }
@@ -344,10 +508,12 @@ private fun RecentSection(
 private fun LocalSection(
     rawCount: Int,
     songs: List<Track>,
-    currentId: Long?,
+    currentKey: String?,
     app: AppContainer,
     shell: Shell,
+    importing: Boolean,
     onImport: () -> Unit,
+    onClear: () -> Unit,
 ) {
     val c = PullTheme.colors
     Column(
@@ -360,11 +526,12 @@ private fun LocalSection(
             trailing = {
                 Row(horizontalArrangement = Arrangement.spacedBy(TAB_GAP_DP.dp)) {
                     HeaderButton(
-                        text = "导入",
+                        text = if (importing) "导入中…" else "导入",
                         fontSize = Typo.SUB.sp,
                         // 原版这颗没有覆盖字色，走主题默认的 TEXT（`LibraryScreen.gd:270-275`）。
                         color = c.text,
                         minHeightDp = HEADER_BUTTON_HEIGHT_DP,
+                        enabled = !importing,
                         onClick = onImport,
                     )
                     HeaderButton(
@@ -372,7 +539,8 @@ private fun LocalSection(
                         fontSize = Typo.META.sp,
                         color = c.textDim,
                         minHeightDp = HEADER_BUTTON_HEIGHT_DP,
-                        onClick = { app.localLibrary.clear() },
+                        enabled = !importing && rawCount > 0,
+                        onClick = onClear,
                     )
                 }
             },
@@ -383,15 +551,15 @@ private fun LocalSection(
             EmptyState(
                 icon = "add",
                 title = "还没有本地音乐",
-                hint = "支持 mp3 / ogg / wav\n导入后会复制到应用私有目录，与源文件无关",
+                hint = "支持 mp3 / ogg / wav / flac\n导入后会复制到应用私有目录，与源文件无关",
                 actionText = "导入音乐",
-                onAction = onImport,
+                onAction = if (importing) null else onImport,
             )
         } else {
             songs.forEach { song ->
                 SongRow(
                     track = song,
-                    playing = currentId != null && song.id == currentId,
+                    playing = currentKey != null && song.playbackKey == currentKey,
                     onClick = {
                         // 队列就是过滤后的本地列表（原版 `_local_visible`，`LibraryScreen.gd:305-309`）。
                         app.playback.playSong(song, songs)
@@ -418,16 +586,17 @@ private val AUDIO_MIME_TYPES = arrayOf(
     "audio/x-wav", // wav
     "audio/wav",
     "audio/flac",
+    "audio/x-flac",
 )
 
 /**
- * 导入结果文案：与 Godot 版逐字一致 ——
- * `已导入 %d 个文件` + 可选 `，跳过 %d 个（格式不支持）` + 可选 `%d 个复制失败`。
- * 注意失败那一段**前面没有逗号**，原版就是这么拼的（`LibraryScreen.gd:321`）。
+ * 导入结果把重复文件、格式不支持和复制失败分别说明，避免把重复文件误报成格式问题。
  */
 private fun buildImportMessage(result: ImportResult): String {
     val parts = StringBuilder("已导入 ${result.imported} 个文件")
-    if (result.skipped.isNotEmpty()) parts.append("，跳过 ${result.skipped.size} 个（格式不支持）")
-    if (result.failed.isNotEmpty()) parts.append("${result.failed.size} 个复制失败")
+    if (result.skipped.isNotEmpty()) parts.append("，跳过 ${result.skipped.size} 个（已在本地库）")
+    if (result.unsupported.isNotEmpty()) parts.append("，忽略 ${result.unsupported.size} 个（格式不支持）")
+    val copyFailures = result.failed.count { it !in result.unsupported }
+    if (copyFailures > 0) parts.append("，${copyFailures} 个复制失败")
     return parts.toString()
 }

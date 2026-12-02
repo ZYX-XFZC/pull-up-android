@@ -1,0 +1,13 @@
+# Include these locations inside the TLS server for music-api.example.com.
+# The upstream service listens on 127.0.0.1:3200.
+
+limit_req zone=pullup_api burst=8 nodelay;
+
+location = /qq-api/search { proxy_pass http://127.0.0.1:3200/search; include proxy_params; }
+location = /qq-api/search/hot { proxy_pass http://127.0.0.1:3200/search/hot; include proxy_params; }
+location = /qq-api/search/suggest { proxy_pass http://127.0.0.1:3200/search/suggest; include proxy_params; }
+location = /qq-api/getSongInfo { proxy_pass http://127.0.0.1:3200/getSongInfo; include proxy_params; }
+location = /qq-api/getAlbumInfo { proxy_pass http://127.0.0.1:3200/getAlbumInfo; include proxy_params; }
+location = /qq-api/getLyric { proxy_pass http://127.0.0.1:3200/getLyric; include proxy_params; }
+location ~ ^/qq-api/getMusicPlay/ { proxy_pass http://127.0.0.1:3200; include proxy_params; }
+location ^~ /qq-api/ { return 404; }

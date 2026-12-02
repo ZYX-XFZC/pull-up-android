@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.Font
@@ -22,7 +24,7 @@ import com.pullup.player.R
  * （`AppTheme.gd:63-79` 与 `docs/REF_QPLAYER.md` 都是这个口径，不是 412dp / 2.62px ——
  * 早期这里写错过，照着算会让全站几何偏大约 4.8%）。
  *
- * 调色板沿用原型：近黑蓝画布 + 青柠强调色 + 卡片发丝描边 + 胶囊按钮 + 逐曲环境光晕。
+ * 调色板参考 Godot 早期版本：近黑画布 + 炭灰卡片 + 紫色强调 + 逐曲环境光晕。
  * 面板材质有「亚克力 / 云母 / 纯色」三档，深浅模式两套令牌。
  */
 
@@ -32,19 +34,6 @@ const val MODE_DARK = 0
 const val MODE_LIGHT = 1
 
 val MODE_NAMES = listOf("深色", "浅色")
-
-/** 面板质感：0 = 亚克力（最透）1 = 云母（中等）2 = 纯色（完全不透明）。 */
-const val PANEL_ACRYLIC = 0
-const val PANEL_MICA = 1
-const val PANEL_SOLID = 2
-
-val PANEL_STYLE_NAMES = listOf("亚克力", "云母", "纯色")
-
-/** 深色模式下的「白纱」浓度（亚克力 / 云母）。 */
-private val PANEL_ALPHAS = listOf(0.065f, 0.105f)
-
-/** 浅色模式下的「白纱」浓度（浅底上要厚一点才看得出是块面板）。 */
-private val PANEL_ALPHAS_LIGHT = listOf(0.55f, 0.78f)
 
 /**
  * 令牌表：所有颜色都由 (模式, 质感) 决定。等价于 AppTheme.refresh_tokens()。
@@ -67,100 +56,102 @@ data class PullColors(
     val track: Color,
     val scrim: Color,
     val shade: Color,
+    val onAccentContainer: Color,
 )
 
-private fun colorsFor(mode: Int, panelStyle: Int): PullColors {
+/** Material You semantic colors projected onto Pull Up's existing visual tokens. */
+data class DynamicPullPalette(
+    val background: Color,
+    val surface: Color,
+    val surfaceVariant: Color,
+    val onBackground: Color,
+    val onSurfaceVariant: Color,
+    val primary: Color,
+    val onPrimary: Color,
+    val secondary: Color,
+    val tertiary: Color,
+    val onSurface: Color,
+    val outline: Color,
+    val outlineVariant: Color,
+    val primaryContainer: Color,
+    val onPrimaryContainer: Color,
+)
+
+private val PALETTE_LIGHT = listOf(
+    Color(0xFF6750A4), Color(0xFF415F91), Color(0xFF386A20), Color(0xFF8B4957), Color(0xFF7A5900),
+)
+private val PALETTE_DARK = listOf(
+    Color(0xFFD0BCFF), Color(0xFFAAC7FF), Color(0xFFA8D68D), Color(0xFFFFB1C1), Color(0xFFE8C36A),
+)
+
+private fun colorsFor(mode: Int, paletteIndex: Int = 0): PullColors {
     val light = mode == MODE_LIGHT
-    val solid = panelStyle >= PANEL_SOLID
-
-    val surface: Color
-    val surfaceHi: Color
-    val card: Color
-    if (solid) {
-        if (light) {
-            surface = Color(1f, 1f, 1f)
-            surfaceHi = Color(1f, 1f, 1f)
-            card = Color(1f, 1f, 1f)
-        } else {
-            // #151619 中性灰，不蓝。
-            val s = Color(0.0823529f, 0.0862745f, 0.0980392f)
-            surface = s
-            surfaceHi = s.lighten(0.07f)
-            card = s.lighten(0.03f)
-        }
-    } else if (light) {
-        val a = PANEL_ALPHAS_LIGHT[panelStyle.coerceIn(0, 1)]
-        surface = Color(1f, 1f, 1f, a)
-        surfaceHi = Color(1f, 1f, 1f, minOf(a + 0.18f, 1f))
-        card = Color(1f, 1f, 1f, maxOf(a - 0.10f, 0f))
-    } else {
-        val a = PANEL_ALPHAS[panelStyle.coerceIn(0, 1)]
-        surface = Color(1f, 1f, 1f, a)
-        surfaceHi = Color(1f, 1f, 1f, minOf(a + 0.055f, 1f))
-        card = Color(1f, 1f, 1f, maxOf(a - 0.02f, 0.001f))
-    }
-
-    val accent: Color
-    val accentHi: Color
-    val onAccent: Color
-    if (light) {
-        // #679818 浅底上的 lime 要压深，否则看不清。
-        accent = Color(0.4039216f, 0.5960784f, 0.1098039f)
-        accentHi = Color(0.4705882f, 0.6745098f, 0.1411765f)
-        onAccent = Color.White
-    } else {
-        accent = Color(0.7372549f, 0.9215686f, 0.4117647f) // #bceb69 lima
-        accentHi = Color(0.8313726f, 0.9647059f, 0.5411765f)
-        onAccent = Color(0.0313726f, 0.0745098f, 0.1372549f)
-    }
-
+    val index = paletteIndex.coerceIn(PALETTE_LIGHT.indices)
+    val base = if (light) lightColorScheme() else darkColorScheme()
+    val accent = if (light) PALETTE_LIGHT[index] else PALETTE_DARK[index]
+    val accentContainer = if (light) blend(accent, Color.White, 0.82f) else blend(accent, Color.Black, 0.68f)
+    val onAccentContainer = if (light) Color(0xFF211A2E) else Color(0xFFF6F0FF)
+    val scheme = base.copy(
+        primary = accent,
+        onPrimary = if (light) Color.White else Color(0xFF332B42),
+        primaryContainer = accentContainer,
+        onPrimaryContainer = onAccentContainer,
+    )
     return PullColors(
-        bg = if (light) Color(0.9294118f, 0.9372549f, 0.9490196f) else Color(0.0509804f, 0.0588235f, 0.0745098f),
-        surface = surface,
-        surfaceHi = surfaceHi,
-        card = card,
-        line = if (light) Color(0f, 0f, 0f, 0.10f) else Color(1f, 1f, 1f, 0.10f),
-        text = if (light) Color(0.0784314f, 0.0862745f, 0.1019608f) else Color(0.9490196f, 0.9568627f, 0.9647059f),
-        textDim = if (light) Color(0.3568628f, 0.3803922f, 0.4274510f) else Color(0.6039216f, 0.6392157f, 0.6862745f),
-        accent = accent,
-        accentHi = accentHi,
-        accentDim = Color(accent.red, accent.green, accent.blue, 0.18f),
-        accent2 = if (light) Color(0.2784314f, 0.3098039f, 0.3529412f) else Color(0.8784314f, 0.8901961f, 0.9058824f),
-        violet = if (light) Color(0.4549019f, 0.4392157f, 0.4039216f) else Color(0.6901961f, 0.6705882f, 0.6274510f),
-        onAccent = onAccent,
-        icon = if (light) Color(0.0784314f, 0.0862745f, 0.1019608f, 0.86f) else Color(1f, 1f, 1f, 0.92f),
-        track = if (light) Color(0f, 0f, 0f, 0.12f) else Color(1f, 1f, 1f, 0.14f),
-        scrim = if (light) Color(0f, 0f, 0f, 0.32f) else Color(0f, 0f, 0f, 0.42f),
-        shade = if (light) Color(0f, 0f, 0f, 0.10f) else Color(0f, 0f, 0f, 0.28f),
+        bg = scheme.background,
+        surface = scheme.surface,
+        surfaceHi = scheme.surfaceVariant,
+        card = scheme.surface,
+        line = scheme.outlineVariant,
+        text = scheme.onSurface,
+        textDim = scheme.onSurfaceVariant,
+        accent = scheme.primary,
+        accentHi = scheme.primary,
+        accentDim = scheme.primaryContainer,
+        accent2 = scheme.secondary,
+        violet = scheme.tertiary,
+        onAccent = scheme.onPrimary,
+        icon = scheme.onSurface,
+        track = scheme.outlineVariant,
+        scrim = scheme.scrim,
+        shade = scheme.outline.copy(alpha = 0.12f),
+        onAccentContainer = scheme.onPrimaryContainer,
     )
 }
 
-private fun Color.lighten(amount: Float): Color = Color(
-    red = (red + (1f - red) * amount).coerceIn(0f, 1f),
-    green = (green + (1f - green) * amount).coerceIn(0f, 1f),
-    blue = (blue + (1f - blue) * amount).coerceIn(0f, 1f),
-    alpha = alpha,
+private fun blend(from: Color, to: Color, amount: Float) = Color(
+    red = from.red + (to.red - from.red) * amount,
+    green = from.green + (to.green - from.green) * amount,
+    blue = from.blue + (to.blue - from.blue) * amount,
+    alpha = 1f,
 )
 
 /**
  * 主题运行时状态。持有当前模式与质感，任何一处改动都会整体重算令牌，
  * Compose 侧直接重组（等价于 Godot 版「就地换色、不重建场景」）。
  */
-class PullThemeState(mode: Int = MODE_DARK, panelStyle: Int = PANEL_ACRYLIC, motionScale: Float = 1f) {
+class PullThemeState(
+    mode: Int = MODE_DARK,
+    motionScale: Float = 1f,
+    paletteIndex: Int = 0,
+    reduceMotion: Boolean = false,
+) {
     var mode by mutableIntStateOf(mode)
-        private set
-    var panelStyle by mutableIntStateOf(panelStyle)
         private set
     var motionScale by mutableStateOf(motionScale)
         private set
+    var paletteIndex by mutableIntStateOf(paletteIndex.coerceIn(PALETTE_LIGHT.indices))
+        private set
+    var reduceMotion by mutableStateOf(reduceMotion)
+        private set
+    private var dynamicPalette by mutableStateOf<DynamicPullPalette?>(null)
 
     /** 令牌表。读它就会订阅模式/质感变化。 */
     val colors: PullColors
-        get() = colorsFor(mode, panelStyle)
+        get() = colorsFor(mode, paletteIndex).withDynamic(dynamicPalette)
 
     val isDark: Boolean get() = mode == MODE_DARK
     val modeName: String get() = MODE_NAMES[mode]
-    val panelStyleName: String get() = PANEL_STYLE_NAMES[panelStyle]
 
     // 注意：不能用 setMode/setPanelStyle/setMotionScale 命名 —— `var x by mutableStateOf`
     // 已经生成了 setX 的 JVM 签名，同名的 fun 会撞成 Platform declaration clash。
@@ -168,19 +159,47 @@ class PullThemeState(mode: Int = MODE_DARK, panelStyle: Int = PANEL_ACRYLIC, mot
         mode = next.coerceIn(0, MODE_NAMES.lastIndex)
     }
 
-    fun applyPanelStyle(next: Int) {
-        panelStyle = next.coerceIn(0, PANEL_STYLE_NAMES.lastIndex)
-    }
+    fun applyPalette(next: Int) { paletteIndex = next.coerceIn(PALETTE_LIGHT.indices) }
+
+    fun applyReduceMotion(next: Boolean) { reduceMotion = next }
 
     fun applyMotionScale(next: Float) {
         motionScale = next.coerceIn(0.25f, 2f)
     }
 
+    fun applyDynamicPalette(next: DynamicPullPalette?) {
+        if (dynamicPalette != next) dynamicPalette = next
+    }
+
     /** 把设计时长换算成当前倍率下的实际时长（倍率越大越快）。 */
-    fun anim(baseSeconds: Float): Int = ((baseSeconds / motionScale) * 1000f).toInt().coerceAtLeast(1)
+    fun anim(baseSeconds: Float): Int = if (reduceMotion) 1 else ((baseSeconds / motionScale) * 1000f).toInt().coerceAtLeast(1)
+
+    fun animMillis(baseMillis: Int): Int = if (reduceMotion) 1 else (baseMillis / motionScale).toInt().coerceAtLeast(1)
 }
 
-val LocalPullColors = staticCompositionLocalOf { colorsFor(MODE_DARK, PANEL_ACRYLIC) }
+private fun PullColors.withDynamic(palette: DynamicPullPalette?): PullColors {
+    if (palette == null) return this
+    return copy(
+        bg = palette.background,
+        surface = palette.surface,
+        surfaceHi = palette.surfaceVariant,
+        card = palette.surface,
+        line = palette.outlineVariant,
+        text = palette.onBackground,
+        textDim = palette.onSurfaceVariant,
+        accent = palette.primary,
+        accentHi = palette.primary,
+        accentDim = palette.primaryContainer,
+        onAccentContainer = palette.onPrimaryContainer,
+        accent2 = palette.secondary,
+        violet = palette.tertiary,
+        onAccent = palette.onPrimary,
+        icon = palette.onSurface.copy(alpha = icon.alpha),
+        track = palette.outlineVariant,
+    )
+}
+
+val LocalPullColors = staticCompositionLocalOf { colorsFor(MODE_DARK) }
 val LocalPullTheme = staticCompositionLocalOf<PullThemeState> { error("PullTheme 未提供") }
 
 /** 便捷取色：`PullTheme.colors.accent`。 */
@@ -199,10 +218,10 @@ object Dims {
     const val PAD_SCREEN = 16
 
     /** 卡片圆角（18px @2.5x）。 */
-    const val RADIUS = 18
+    const val RADIUS = 16
 
     /** 内部小格子圆角。 */
-    const val RADIUS_SMALL = 13
+    const val RADIUS_SMALL = 12
 
     /** 胶囊。 */
     const val RADIUS_PILL = 999
@@ -215,17 +234,17 @@ fun pullShape(radius: Int) = RoundedCornerShape(radius.dp)
 
 object Typo {
     /** 首页问候语 / 播放页歌名。原稿 64px。 */
-    const val DISPLAY = 26
+    const val DISPLAY = 32
     /** 二级页标题。原稿 50px。 */
-    const val TITLE = 20
+    const val TITLE = 24
     /** 播放页歌词行、正文。原稿 42px。 */
-    const val BODY = 17
+    const val BODY = 16
     /** 按钮、设置行标题。原稿 32px。 */
-    const val SUB = 13
+    const val SUB = 14
     /** 副标题、时间戳。原稿 28px。 */
-    const val META = 11
-    /** 全大写小标（YOUR SOUND, YOUR SPACE）。原稿 24px。 */
-    const val EYEBROW = 10
+    const val META = 12
+    /** 微型标签。原稿 24px。 */
+    const val EYEBROW = 12
 }
 
 // ---- 动效时长（秒，原稿常量） ---------------------------------------------

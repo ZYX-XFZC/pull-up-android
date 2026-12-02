@@ -1,0 +1,20 @@
+services:
+  qq-music-api:
+    build:
+      context: .
+      args:
+        QQ_API_REF: ${QQ_API_REF:-v3.3.9}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 127.0.0.1
+      PORT: 3200
+      AUTO_OPEN_EXPLORER: "false"
+      QQ_PTLOGIN_HTTP_ENABLED: "0"
+    ports:
+      - "127.0.0.1:${QQ_API_PORT:-3200}:3200"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true

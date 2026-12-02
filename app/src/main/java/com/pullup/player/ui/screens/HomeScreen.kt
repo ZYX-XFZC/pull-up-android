@@ -7,6 +7,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,8 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,9 +49,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pullup.player.data.LocalPlaylist
 import com.pullup.player.data.PlaylistKind
 import com.pullup.player.data.Playlists
+import com.pullup.player.data.RecommendationCoordinator
 import com.pullup.player.data.TasteModel
-import com.pullup.player.data.TextGuard
 import com.pullup.player.data.Track
+import com.pullup.player.data.TextGuard
 import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
 import com.pullup.player.ui.components.Cover
@@ -56,7 +61,6 @@ import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.pullShape
-import kotlinx.coroutines.launch
 
 /** 首页日推封顶：与 Godot 版 `HomeScreen.MAX_DAILY` 一致（`HomeScreen.gd:29`）。 */
 private const val MAX_DAILY = 35
@@ -86,6 +90,7 @@ private const val HEADER_GAP_DP = 5.6f
 private const val HEADER_ICON_RATIO = 0.92f
 
 private const val HEADER_BUTTON_DP = 38
+private const val HEADER_BUTTON_TARGET_DP = 48
 
 /** 搜索胶囊高 120px（`HomeScreen.gd:321`）。 */
 private const val SEARCH_PILL_DP = 48
@@ -104,6 +109,8 @@ private const val HERO_HEIGHT_DP = 150.4f
 
 /** 大卡封面 `HERO_ART = 300.0`（`UIFactory.gd:145`）。 */
 private const val HERO_ART_DP = 120
+private const val COMPACT_HERO_ART_DP = 72
+private const val HERO_WIDE_BREAKPOINT_DP = 360
 
 /** 大卡四边内边距与行间距都是 38px（`UIFactory.gd:507,512`）。 */
 private const val HERO_PAD_DP = 15.2f
@@ -161,8 +168,7 @@ private const val LINE_HEIGHT_RATIO = 1.45f
  *
  * 1 Header（♪ + Pull Up + 搜索圆钮，`:275-313`）
  * 2 Scroll 容器（`:105-111`）
- * 3 eyebrow `YOUR SOUND, YOUR SPACE`（`:120`）
- * 4 问候语 `今晚，听点什么？`（`:124-129`）
+ * 4 问候语 `想听点什么？`（`:124-129`）
  * 5 搜索胶囊（`:317-355`）
  * 6 「今日推荐歌单」大卡（`:403-420` → `UIFactory.make_playlist_hero`）
  * 7 加载态标签（`:140-146`）与隐藏的 DailyHeader / DailyList（`:153-161`）
@@ -178,49 +184,32 @@ private const val LINE_HEIGHT_RATIO = 1.45f
 @Composable
 fun HomeScreen() {
     val app = LocalApp.current
+    val scope = rememberCoroutineScope()
+    val coordinator = remember(app, scope) {
+        RecommendationCoordinator(scope) {
+            app.api.getRecommend().map { TasteModel.rankSongs(it, app.preferences) }
+        }
+    }
+    HomeScreen(coordinator)
+}
+
+@Composable
+internal fun HomeScreen(coordinator: RecommendationCoordinator) {
+    val app = LocalApp.current
     val shell = LocalShell.current
     val c = PullTheme.colors
-    val scope = rememberCoroutineScope()
 
     val playlists by app.playlists.playlists.collectAsStateWithLifecycle()
     val favorites by app.favorites.songs.collectAsStateWithLifecycle()
+    val history by app.history.entries.collectAsStateWithLifecycle()
     val blacklist by app.blacklist.entries.collectAsStateWithLifecycle()
+    val recommendation by coordinator.state.collectAsStateWithLifecycle()
+    val raw = recommendation.songs
 
-    var loading by remember { mutableStateOf(true) }
-    var status by remember { mutableStateOf("加载中…") }
     var heroMessage by remember { mutableStateOf<String?>(null) }
-    var raw by remember { mutableStateOf<List<Track>>(emptyList()) }
     var pendingDelete by remember { mutableStateOf<LocalPlaylist?>(null) }
 
-    /**
-     * 对应 `_show_loading(text)` + `APIHandler.get_recommend()`（`HomeScreen.gd:84-85, 495-497`）：
-     * 首次进入是 `加载中…`，点刷新是 `正在刷新歌单…`。
-     */
-    suspend fun load(statusText: String) {
-        loading = true
-        status = statusText
-        app.api.getRecommend().fold(
-            onSuccess = { songs ->
-                if (songs.isEmpty()) {
-                    // 已经落过盘的歌单还在，就别用错误文案把它顶掉（`HomeScreen.gd:369`）
-                    if (!app.playlists.hasDaily()) heroMessage = "每日推荐加载失败：没有拿到数据"
-                } else {
-                    // 日推排序＝口味模型（节奏 / 旋律 / 人声 × 语种 × 标签），分高者在前
-                    raw = TasteModel.rankSongs(songs, app.preferences)
-                    heroMessage = null
-                }
-            },
-            onFailure = { e ->
-                if (!app.playlists.hasDaily()) {
-                    heroMessage = "每日推荐加载失败：${e.message ?: "未知错误"}"
-                }
-            },
-        )
-        // 请求回来即隐藏（`_hide_loading()`，`HomeScreen.gd:363`）
-        loading = false
-    }
-
-    LaunchedEffect(Unit) { load("加载中…") }
+    LaunchedEffect(coordinator) { coordinator.refresh() }
 
     // 黑名单一变就地重排（不再打接口）；全被挡住时给个说法，否则下面就是一片空。
     LaunchedEffect(raw, blacklist) {
@@ -237,6 +226,8 @@ fun HomeScreen() {
     val daily = playlists.firstOrNull {
         it.id == Playlists.DAILY_ID && it.songs.isNotEmpty()
     }
+    val recentSongs = app.blacklist.filterSongs(history.map { it.song })
+    val mostRecent = recentSongs.firstOrNull()
 
     // 「我的歌单」架：最前面固定一张「我的收藏」，其后是用户自建歌单（`HomeScreen.gd:429-430`）。
     // 今日推荐歌单不在这条架上 —— 它已经是首页大卡。
@@ -264,14 +255,25 @@ fun HomeScreen() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(SECTION_GAP_DP.dp),
         ) {
-            // 3 eyebrow（无字距 —— `UIFactory.make_eyebrow` 只设字号与颜色）
-            Text(text = "YOUR SOUND, YOUR SPACE", color = c.textDim, fontSize = Typo.EYEBROW.sp)
-
-            // 4 问候语
-            Text(text = "今晚，听点什么？", color = c.text, fontSize = Typo.DISPLAY.sp, fontWeight = FontWeight.SemiBold)
+            // 问候语
+            Text(text = "想听点什么？", color = c.text, fontSize = Typo.DISPLAY.sp, fontWeight = FontWeight.SemiBold)
 
             // 5 搜索胶囊
             SearchField(hint = "搜索歌曲、歌手或专辑", onClick = { shell.goSearch() })
+
+            HomeQuickAccess(
+                recent = mostRecent,
+                favoriteCount = favorites.size,
+                onRecent = {
+                    if (mostRecent == null) {
+                        shell.goSearch()
+                    } else {
+                        app.playback.playSong(mostRecent, recentSongs)
+                        shell.openPlayer()
+                    }
+                },
+                onFavorites = shell::goLibrary,
+            )
 
             // 6 大卡：`_hero` 里要么是歌单卡，要么是一条居中提示（`HomeScreen.gd:366-382, 403-420`）
             val message = heroMessage
@@ -296,17 +298,28 @@ fun HomeScreen() {
 
             // 7 加载态标签（`_loading`，居中、FONT_BODY / TEXT_DIM、最小高 140px）。
             // 它在大卡**下面**，所以「有落盘日推 + 正在拉取」时两者同时在场（原版行为）。
-            if (loading) HomeMessage(status)
+            if (recommendation.loading) {
+                HomeMessage(if (daily == null) "加载中…" else "正在刷新歌单…")
+            } else {
+                recommendation.error?.let { error ->
+                    HomeMessage(if (daily == null) error else "$error\n已保留上次歌单，可重试刷新")
+                }
+            }
 
             // 原版在其后还建了 `DailyHeader`（`每日推荐` / `最多 35 首`）与 `DailyList` 格子，
             // 但两个容器都 `visible = false`（`HomeScreen.gd:153-161`）——它们不参与布局，
             // 只是给 `--black` 自检探针计数用的，渲染出来没有任何视觉效果，故此处不建节点。
 
-            // 8 刷新 / 新建：**上下两颗整宽纯文字按钮**，不是并排（`HomeScreen.gd:165-179`）
-            Column(verticalArrangement = Arrangement.spacedBy(ACTION_GAP_DP.dp)) {
-                HomeActionButton("刷新歌单") { scope.launch { load("正在刷新歌单…") } }
-                HomeActionButton("新建歌单") { shell.openEditor() }
-            }
+            // 8 刷新保留为次级单项操作，避免与推荐卡及快捷播放争夺首页主视觉。
+            HomeActionButton(
+                text = when {
+                    recommendation.loading -> "刷新中…"
+                    recommendation.error != null -> "重试刷新"
+                    else -> "换一组推荐"
+                },
+                enabled = !recommendation.loading,
+                onClick = coordinator::refresh,
+            )
 
             // 9 我的歌单小节头：等价于 make_section_header("我的歌单", "", "新建歌单")
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -317,12 +330,15 @@ fun HomeScreen() {
                     lineHeight = (Typo.BODY * LINE_HEIGHT_RATIO).sp,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = "新建歌单 ›",
-                    color = c.accent2,
-                    fontSize = Typo.SUB.sp,
-                    modifier = Modifier.clickable { shell.openEditor() },
-                )
+                Box(
+                    modifier = Modifier
+                        .testTag("home-create-playlist")
+                        .heightIn(min = 48.dp)
+                        .clickable { shell.openEditor() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text = "新建歌单 ›", color = c.accent2, fontSize = Typo.SUB.sp)
+                }
             }
 
             // 10 横滑歌单架（原版是 HBoxContainer 放进横向 ScrollContainer，不是懒加载列表）
@@ -381,6 +397,97 @@ fun HomeScreen() {
     }
 }
 
+@Composable
+private fun HomeQuickAccess(
+    recent: Track?,
+    favoriteCount: Int,
+    onRecent: () -> Unit,
+    onFavorites: () -> Unit,
+) {
+    val stacked = LocalDensity.current.fontScale >= 1.3f
+    if (stacked) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            QuickAccessCard(
+                title = "继续播放",
+                subtitle = recent?.name ?: "搜索并播放一首歌",
+                icon = "play",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onRecent,
+            )
+            QuickAccessCard(
+                title = "我的收藏",
+                subtitle = "$favoriteCount 首歌曲",
+                icon = "heart_filled",
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onFavorites,
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            QuickAccessCard(
+                title = "继续播放",
+                subtitle = recent?.name ?: "搜索并播放一首歌",
+                icon = "play",
+                modifier = Modifier.weight(1f),
+                onClick = onRecent,
+            )
+            QuickAccessCard(
+                title = "我的收藏",
+                subtitle = "$favoriteCount 首歌曲",
+                icon = "heart_filled",
+                modifier = Modifier.weight(1f),
+                onClick = onFavorites,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickAccessCard(
+    title: String,
+    subtitle: String,
+    icon: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val c = PullTheme.colors
+    Column(
+        modifier = modifier
+            .heightIn(min = 64.dp)
+            .clip(pullShape(Dims.RADIUS_SMALL))
+            .background(c.surface)
+            .border(1.dp, c.line, pullShape(Dims.RADIUS_SMALL))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            IconAsset(name = icon, color = c.accentHi, modifier = Modifier.size(18.dp))
+            Text(
+                text = title,
+                color = c.text,
+                fontSize = Typo.SUB.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("home-quick-access-title-$title"),
+            )
+        }
+        Text(
+            text = subtitle,
+            color = c.textDim,
+            fontSize = Typo.META.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 /** 确认弹窗的一步：文案 + 两颗按钮的字。 */
 internal data class ConfirmStep(val message: String, val confirm: String, val cancel: String)
 
@@ -420,7 +527,7 @@ private fun HomeHeader(onSearch: () -> Unit) {
         )
         Box(
             modifier = Modifier
-                .size(HEADER_BUTTON_DP.dp)
+                .size(HEADER_BUTTON_TARGET_DP.dp)
                 .clip(CircleShape)
                 .background(c.surface)
                 .clickable(onClick = onSearch)
@@ -449,7 +556,7 @@ private fun SearchField(hint: String, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(SEARCH_PILL_DP.dp)
+            .heightIn(min = SEARCH_PILL_DP.dp)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(c.surface)
             .border(1.dp, c.line, pullShape(Dims.RADIUS_SMALL))
@@ -463,7 +570,14 @@ private fun SearchField(hint: String, onClick: () -> Unit) {
             modifier = Modifier.size(SEARCH_ICON_DP.dp),
         )
         Spacer(Modifier.width(SEARCH_GAP_DP.dp))
-        Text(text = hint, color = c.textDim, fontSize = Typo.SUB.sp)
+        Text(
+            text = hint,
+            color = c.textDim,
+            fontSize = Typo.SUB.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).testTag("home-search-hint"),
+        )
     }
 }
 
@@ -472,25 +586,26 @@ private fun SearchField(hint: String, onClick: () -> Unit) {
  * 高 120px = 48dp，FONT_SUB，底色 `button_box(SURFACE)`（只有填充、**没有描边**）。
  */
 @Composable
-private fun HomeActionButton(text: String, onClick: () -> Unit) {
+private fun HomeActionButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
     val c = PullTheme.colors
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(ACTION_HEIGHT_DP.dp)
+            .heightIn(min = ACTION_HEIGHT_DP.dp)
             .clip(pullShape(Dims.RADIUS_SMALL))
             .background(c.surface)
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, color = c.text, fontSize = Typo.SUB.sp)
+        Text(text = text, color = if (enabled) c.text else c.textDim, fontSize = Typo.SUB.sp)
     }
 }
 
 /**
  * 「今日推荐歌单」大卡，移植自 `UIFactory._make_feature_card()`（`UIFactory.gd:443-544`）。
  *
- * - 高 `HERO_HEIGHT = 376px` = 150.4dp，`card_box(RADIUS)`（CARD 底 + 发丝线）。
+ * - 最小高 `HERO_HEIGHT = 376px` = 150.4dp；窄屏或大字体切换为内容自适应布局。
  * - 底上再叠一层 135° 斜向渐变（SURFACE_HI → SURFACE），右上角一团 20% 紫光斑。
  * - 内边距 38px、行间距 38px；左封面 `HERO_ART = 300px` = 120dp，圆角 `ART_RADIUS = 10px`。
  * - 右侧信息列：kicker FONT_META / ACCENT_2、标题 FONT_TITLE / TEXT、副标题 FONT_SUB / TEXT_DIM，
@@ -508,6 +623,7 @@ private fun HeroCard(
     onLongPress: () -> Unit,
 ) {
     val c = PullTheme.colors
+    val fontScale = LocalDensity.current.fontScale
     val coverUrl = playlist.songs.firstOrNull()?.cover?.takeIf { it.isNotBlank() } ?: playlist.cover
     // 副标题 = "N 首" (+ 创建者) (+ 私密)，用 " · " 拼（`UIFactory.gd:424-433`）
     val count = if (playlist.trackCount > 0) playlist.trackCount else playlist.songs.size
@@ -517,19 +633,21 @@ private fun HeroCard(
         if (playlist.isPrivate) add("私密")
     }.joinToString(" · ")
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(HERO_HEIGHT_DP.dp)
+            .heightIn(min = HERO_HEIGHT_DP.dp)
             .clip(pullShape(Dims.RADIUS))
             .background(c.card)
             .border(1.dp, c.line, pullShape(Dims.RADIUS))
-            .combinedClickable(onClick = onOpen, onLongClick = onLongPress),
+            .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
+            .testTag("home-recommendation-card"),
     ) {
+        val compact = maxWidth < HERO_WIDE_BREAKPOINT_DP.dp || fontScale >= 1.3f
         // 斜向渐变底（`UIFactory.gd:463-479`）
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .matchParentSize()
                 .background(Brush.linearGradient(listOf(c.surfaceHi, c.surface))),
         )
         // 右上角一团模糊紫光（`UIFactory.gd:481-505`）
@@ -544,56 +662,93 @@ private fun HeroCard(
                     ),
                 ),
         )
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(HERO_PAD_DP.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(HERO_PAD_DP.dp),
-        ) {
-            Cover(url = coverUrl, size = HERO_ART_DP, corner = 4)
+        if (compact) {
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth().padding(HERO_PAD_DP.dp),
                 verticalArrangement = Arrangement.spacedBy(HERO_INFO_GAP_DP.dp),
             ) {
-                Text(
-                    text = "PULSE SELECT · 今日推荐歌单",
-                    color = c.accent2,
-                    fontSize = Typo.META.sp,
-                    lineHeight = (Typo.META * LINE_HEIGHT_RATIO).sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = TextGuard.mask(playlist.name),
-                    color = c.text,
-                    fontSize = Typo.TITLE.sp,
-                    lineHeight = (Typo.TITLE * LINE_HEIGHT_RATIO).sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subtitle,
-                    color = c.textDim,
-                    fontSize = Typo.SUB.sp,
-                    lineHeight = (Typo.SUB * LINE_HEIGHT_RATIO).sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(HERO_ACTION_DP.dp)
-                        .clip(pullShape(Dims.RADIUS_SMALL))
-                        .background(c.accent)
-                        .clickable(onClick = onPlay),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 「▶」后面是**两个空格**（`UIFactory.gd:439` 逐字）
-                    Text(text = "▶  立即聆听", color = c.onAccent, fontSize = Typo.SUB.sp)
+                    Cover(url = coverUrl, size = COMPACT_HERO_ART_DP, corner = 4)
+                    HeroTextStack(
+                        playlistName = playlist.name,
+                        subtitle = subtitle,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                HeroPlayButton(onPlay = onPlay, minimumHeight = 48.dp)
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(HERO_PAD_DP.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(HERO_PAD_DP.dp),
+            ) {
+                Cover(url = coverUrl, size = HERO_ART_DP, corner = 4)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(HERO_INFO_GAP_DP.dp),
+                ) {
+                    HeroTextStack(
+                        playlistName = playlist.name,
+                        subtitle = subtitle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    HeroPlayButton(onPlay = onPlay, minimumHeight = HERO_ACTION_DP.dp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HeroTextStack(playlistName: String, subtitle: String, modifier: Modifier = Modifier) {
+    val c = PullTheme.colors
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(HERO_INFO_GAP_DP.dp)) {
+        Text(
+            text = "今日推荐",
+            color = c.accent2,
+            fontSize = Typo.META.sp,
+            lineHeight = (Typo.META * LINE_HEIGHT_RATIO).sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = TextGuard.mask(playlistName),
+            color = c.text,
+            fontSize = Typo.TITLE.sp,
+            lineHeight = (Typo.TITLE * LINE_HEIGHT_RATIO).sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = subtitle,
+            color = c.textDim,
+            fontSize = Typo.SUB.sp,
+            lineHeight = (Typo.SUB * LINE_HEIGHT_RATIO).sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun HeroPlayButton(onPlay: () -> Unit, minimumHeight: androidx.compose.ui.unit.Dp) {
+    val c = PullTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = minimumHeight)
+            .clip(pullShape(Dims.RADIUS_SMALL))
+            .background(c.accent)
+            .clickable(onClick = onPlay),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 「▶」后面是**两个空格**（`UIFactory.gd:439` 逐字）
+        Text(text = "▶  立即聆听", color = c.onAccent, fontSize = Typo.SUB.sp)
     }
 }
 

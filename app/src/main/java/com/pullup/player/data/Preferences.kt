@@ -34,14 +34,33 @@ class Preferences(context: Context) {
 
         val MOTION_STEPS = listOf(0.5f, 0.75f, 1.0f, 1.5f, 2.0f)
 
+        const val THEME_SYSTEM = 0
+        const val THEME_DARK = 1
+        const val THEME_LIGHT = 2
+        val THEME_MODE_LABELS = listOf("跟随系统", "深色", "浅色")
+
+        const val PALETTE_VIOLET = 0
+        const val PALETTE_BLUE = 1
+        const val PALETTE_GREEN = 2
+        const val PALETTE_ROSE = 3
+        const val PALETTE_AMBER = 4
+        val COLOR_PALETTES = listOf("薰衣草紫", "海湾蓝", "森林绿", "玫瑰粉", "琥珀橙")
+
         val SOURCE_LEVELS = listOf(
             "网易云" to "netease",
             "QQ 音乐" to "tencent",
-            "酷狗" to "kugou",
-            "酷我" to "kuwo",
-            "咪咕" to "migu",
         )
         const val DEFAULT_SOURCE = 0
+
+        /** 在线曲库切换只暴露当前产品支持的两个平台；旧 SOURCE_LEVELS 继续保留用于兼容身份码。 */
+        val ONLINE_PLATFORM_LEVELS = listOf(
+            "网易云音乐源" to "netease",
+            "QQ 音乐源" to "tencent",
+        )
+
+        /** 播放地址 API。旧版的 source 仍保留给 Meting server 选择。 */
+        val API_LEVELS: List<ApiProvider> = ApiProviders.ALL
+        const val DEFAULT_API = 0
 
         val QUALITY_LEVELS: List<Pair<String, Int>> = Quality.LEVELS.map { it.label to it.bitrate }
         const val DEFAULT_QUALITY = Quality.DEFAULT_INDEX
@@ -61,11 +80,17 @@ class Preferences(context: Context) {
         private val KEY_WEIGHTS = stringPreferencesKey("taste_weights")
         private val KEY_MOTION = floatPreferencesKey("motion_scale")
         private val KEY_SOURCE = intPreferencesKey("audio_source")
+        private val KEY_ONLINE_PLATFORM = stringPreferencesKey("online_platform")
+        private val KEY_API_PROVIDER = stringPreferencesKey("audio_api_provider")
         private val KEY_BITRATE_INDEX = intPreferencesKey("audio_bitrate_index")
         private val KEY_LEGACY_QUALITY = intPreferencesKey("audio_quality")
         private val KEY_SPEED = floatPreferencesKey("audio_speed")
         private val KEY_PANEL_STYLE = intPreferencesKey("look_panel_style")
         private val KEY_DARK_MODE = booleanPreferencesKey("look_dark_mode")
+        private val KEY_THEME_MODE = intPreferencesKey("look_theme_mode")
+        private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("look_dynamic_color")
+        private val KEY_COLOR_PALETTE = intPreferencesKey("look_color_palette")
+        private val KEY_REDUCE_MOTION = booleanPreferencesKey("look_reduce_motion")
         private val KEY_BOOT_ANIM = booleanPreferencesKey("look_boot_animation")
         private val KEY_TAGS = stringPreferencesKey("taste_tags")
         private val KEY_LANGUAGES = stringPreferencesKey("taste_languages")
@@ -86,10 +111,15 @@ class Preferences(context: Context) {
     private var weights = KINDS.associateWith { DEFAULT_WEIGHT }.toMutableMap()
     private var motionScale = 1.0f
     private var sourceIndex = DEFAULT_SOURCE
+    private var onlinePlatformKeyValue = ONLINE_PLATFORM_LEVELS.first().second
+    private var apiProviderKeyValue = ApiProviders.ALL[DEFAULT_API].key
     private var bitrateIndex = DEFAULT_QUALITY
     private var speed = 1.0f
-    private var panelStyleValue = 0
     private var darkModeValue = true
+    private var themeModeValue = THEME_SYSTEM
+    private var dynamicColorValue = true
+    private var colorPaletteValue = PALETTE_VIOLET
+    private var reduceMotionValue = false
     private var bootAnimationValue = true
     private var tagsValue = mutableListOf<String>()
     private var languagesValue = LANGUAGE_CODES.associateWith { true }.toMutableMap()
@@ -110,16 +140,28 @@ class Preferences(context: Context) {
         weights = parseWeights(p[KEY_WEIGHTS])
         motionScale = (p[KEY_MOTION] ?: 1.0f).coerceIn(0.25f, 3.0f)
         sourceIndex = (p[KEY_SOURCE] ?: DEFAULT_SOURCE).coerceIn(0, SOURCE_LEVELS.lastIndex)
+        onlinePlatformKeyValue = normalizeOnlinePlatform(
+            p[KEY_ONLINE_PLATFORM]
+                ?: SOURCE_LEVELS.getOrNull(sourceIndex)?.second,
+        )
+        apiProviderKeyValue = ApiProviders.byKey(p[KEY_API_PROVIDER] ?: ApiProviders.AUTO).key
         val legacy = p[KEY_LEGACY_QUALITY]
         bitrateIndex = if (legacy != null && p[KEY_BITRATE_INDEX] == null) {
             val v = LEGACY_BITRATES[legacy.coerceIn(0, LEGACY_BITRATES.lastIndex)]
             bitrateIndexFor(v)
         } else {
             (p[KEY_BITRATE_INDEX] ?: DEFAULT_QUALITY).coerceIn(0, QUALITY_LEVELS.lastIndex)
-        }
+        }.let(::normalizeBitrateIndex)
         speed = (p[KEY_SPEED] ?: 1.0f).coerceIn(0.25f, 3.0f)
-        panelStyleValue = (p[KEY_PANEL_STYLE] ?: 0).coerceIn(0, 2)
         darkModeValue = p[KEY_DARK_MODE] ?: true
+        themeModeValue = p[KEY_THEME_MODE] ?: if (p[KEY_DARK_MODE] != null) {
+            if (darkModeValue) THEME_DARK else THEME_LIGHT
+        } else {
+            THEME_SYSTEM
+        }
+        dynamicColorValue = p[KEY_DYNAMIC_COLOR] ?: true
+        colorPaletteValue = (p[KEY_COLOR_PALETTE] ?: PALETTE_VIOLET).coerceIn(COLOR_PALETTES.indices)
+        reduceMotionValue = p[KEY_REDUCE_MOTION] ?: false
         bootAnimationValue = p[KEY_BOOT_ANIM] ?: true
         tagsValue = parseTags(p[KEY_TAGS]).toMutableList()
         languagesValue = parseLanguages(p[KEY_LANGUAGES]).toMutableMap()
@@ -197,6 +239,21 @@ class Preferences(context: Context) {
         save(w(KEY_WEIGHTS, JSONObject(weights as Map<*, *>).toString()))
     }
 
+    /** 一次写入一组权重，供快捷口味方案使用。 */
+    fun setWeights(values: Map<String, Int>) {
+        val next = KINDS.associateWith { kind ->
+            (values[kind] ?: DEFAULT_WEIGHT).coerceIn(0, 100)
+        }.toMutableMap()
+        if (next == weights) return
+        weights = next
+        save(w(KEY_WEIGHTS, JSONObject(weights as Map<*, *>).toString()))
+    }
+
+    /** 只恢复口味权重，保留标签、语种以及其它播放/外观设置。 */
+    fun resetTasteWeights() {
+        setWeights(KINDS.associateWith { DEFAULT_WEIGHT })
+    }
+
     // -----------------------------------------------------------------------
     // 音源 / 音质 / 倍速
     // -----------------------------------------------------------------------
@@ -205,12 +262,77 @@ class Preferences(context: Context) {
     fun sourceLabel(): String = SOURCE_LEVELS[sourceIndex()].first
     fun sourceServer(): String = SOURCE_LEVELS[sourceIndex()].second
 
-    fun cycleSource() {
-        sourceIndex = (sourceIndex + 1) % SOURCE_LEVELS.size
+    /** 通过稳定的平台 key 设置在线曲库，供设置页和导入配置使用。 */
+    fun setSourceServer(server: String) {
+        val next = SOURCE_LEVELS.indexOfFirst { it.second == MusicPlatforms.normalize(server) }
+            .takeIf { it >= 0 } ?: DEFAULT_SOURCE
+        if (next == sourceIndex()) return
+        sourceIndex = next
         save(w(KEY_SOURCE, sourceIndex))
     }
 
-    fun bitrateIndex(): Int = bitrateIndex.coerceIn(0, Quality.LEVELS.lastIndex)
+    fun setSourceIndex(index: Int) {
+        val safe = index.coerceIn(0, SOURCE_LEVELS.lastIndex)
+        if (safe == sourceIndex()) return
+        sourceIndex = safe
+        save(w(KEY_SOURCE, sourceIndex))
+    }
+
+    fun cycleSource() {
+        sourceIndex = (sourceIndex + 1) % SOURCE_LEVELS.size
+        SOURCE_LEVELS.getOrNull(sourceIndex)?.second?.let { server ->
+            if (ONLINE_PLATFORM_LEVELS.any { it.second == server }) onlinePlatformKeyValue = server
+        }
+        save(w(KEY_SOURCE, sourceIndex))
+        save(w(KEY_ONLINE_PLATFORM, onlinePlatformKeyValue))
+    }
+
+    /** 全局在线曲库选择。仅网易云和 QQ 音乐会出现在设置界面。 */
+    fun onlinePlatformKey(): String = normalizeOnlinePlatform(onlinePlatformKeyValue)
+    fun onlinePlatformLabel(): String = ONLINE_PLATFORM_LEVELS.first { it.second == onlinePlatformKey() }.first
+
+    fun setOnlinePlatform(key: String) {
+        val next = normalizeOnlinePlatform(key)
+        if (next == onlinePlatformKeyValue) return
+        onlinePlatformKeyValue = next
+        // Keep the legacy Meting server selector in sync until all providers use the new key.
+        sourceIndex = SOURCE_LEVELS.indexOfFirst { it.second == next }.takeIf { it >= 0 } ?: DEFAULT_SOURCE
+        save(w(KEY_ONLINE_PLATFORM, next))
+        save(w(KEY_SOURCE, sourceIndex))
+    }
+
+    fun cycleOnlinePlatform() {
+        val current = ONLINE_PLATFORM_LEVELS.indexOfFirst { it.second == onlinePlatformKey() }.coerceAtLeast(0)
+        setOnlinePlatform(ONLINE_PLATFORM_LEVELS[(current + 1) % ONLINE_PLATFORM_LEVELS.size].second)
+    }
+
+    private fun normalizeOnlinePlatform(key: String?): String =
+        ONLINE_PLATFORM_LEVELS.firstOrNull { it.second == key }?.second ?: ONLINE_PLATFORM_LEVELS.first().second
+
+    /** 当前播放地址 API。与旧的 sourceServer 相互独立。 */
+    fun apiProviderKey(): String = ApiProviders.byKey(apiProviderKeyValue).key
+    fun apiProviderIndex(): Int = ApiProviders.indexOf(apiProviderKey())
+    fun apiProviderLabel(): String = ApiProviders.byKey(apiProviderKey()).label
+    fun apiProviderDescription(): String = ApiProviders.byKey(apiProviderKey()).description
+
+    fun setApiProvider(key: String) {
+        val next = ApiProviders.byKey(key).key
+        if (next == apiProviderKeyValue) return
+        apiProviderKeyValue = next
+        save(w(KEY_API_PROVIDER, next))
+    }
+
+    fun setApiProviderIndex(index: Int) {
+        val safe = index.coerceIn(0, API_LEVELS.lastIndex)
+        setApiProvider(API_LEVELS[safe].key)
+    }
+
+    fun cycleApiProvider() {
+        setApiProviderIndex((apiProviderIndex() + 1) % API_LEVELS.size)
+    }
+
+    /** 旧身份码可能保存过无损/母带索引；读取时迁移到当前仍可请求的最高基础档。 */
+    fun bitrateIndex(): Int = normalizeBitrateIndex(bitrateIndex)
     fun qualityKey(): String = Quality.LEVELS[bitrateIndex()].key
 
     fun bitrateLabel(): String {
@@ -221,13 +343,22 @@ class Preferences(context: Context) {
     fun bitrate(): Int = Quality.LEVELS[bitrateIndex()].bitrate
 
     fun setBitrateIndex(index: Int) {
-        val next = index.coerceIn(0, Quality.LEVELS.lastIndex)
+        val next = normalizeBitrateIndex(index)
         if (next == bitrateIndex) return
         bitrateIndex = next
         save(w(KEY_BITRATE_INDEX, next))
     }
 
-    fun cycleBitrate() = setBitrateIndex((bitrateIndex + 1) % Quality.LEVELS.size)
+    fun cycleBitrate() {
+        val supported = Quality.LEVELS.indices.filter { Quality.LEVELS[it].implemented }
+        val current = supported.indexOf(bitrateIndex()).coerceAtLeast(0)
+        setBitrateIndex(supported[(current + 1) % supported.size])
+    }
+
+    private fun normalizeBitrateIndex(index: Int): Int {
+        val safe = index.coerceIn(0, Quality.LEVELS.lastIndex)
+        return if (Quality.LEVELS[safe].implemented) safe else Quality.DEFAULT_INDEX
+    }
 
     fun bitrateIndexFor(bitrate: Int): Int {
         var best = 0
@@ -289,24 +420,50 @@ class Preferences(context: Context) {
         setMotionScale(next)
     }
 
-    fun darkMode(): Boolean = darkModeValue
+    /** Legacy compatibility helper; system mode returns the historical dark default. */
+    fun darkMode(): Boolean = themeModeValue != THEME_LIGHT
     fun setDarkMode(enabled: Boolean) {
-        if (enabled == darkModeValue) return
-        darkModeValue = enabled
-        save(w(KEY_DARK_MODE, enabled))
+        setThemeMode(if (enabled) THEME_DARK else THEME_LIGHT)
     }
-    fun toggleDarkMode() = setDarkMode(!darkModeValue)
-    fun darkModeLabel(): String = if (darkModeValue) "已开启" else "已关闭"
+    fun toggleDarkMode() = setDarkMode(!darkMode())
+    fun darkModeLabel(): String = when (themeModeValue) {
+        THEME_SYSTEM -> "跟随系统"
+        THEME_DARK -> "深色"
+        else -> "浅色"
+    }
 
-    fun panelStyle(): Int = panelStyleValue
-    fun setPanelStyle(index: Int) {
-        val next = index.coerceIn(0, 2)
-        if (next == panelStyleValue) return
-        panelStyleValue = next
-        save(w(KEY_PANEL_STYLE, next))
+    fun themeMode(): Int = themeModeValue
+    fun themeModeLabel(): String = THEME_MODE_LABELS[themeModeValue.coerceIn(THEME_MODE_LABELS.indices)]
+    fun setThemeMode(value: Int) {
+        val next = value.coerceIn(THEME_SYSTEM, THEME_LIGHT)
+        if (next == themeModeValue) return
+        themeModeValue = next
+        darkModeValue = next != THEME_LIGHT
+        save(w(KEY_THEME_MODE, next), w(KEY_DARK_MODE, darkModeValue))
     }
-    fun cyclePanelStyle() = setPanelStyle((panelStyleValue + 1) % 3)
-    fun panelStyleName(): String = com.pullup.player.ui.theme.PANEL_STYLE_NAMES[panelStyleValue]
+
+    fun dynamicColor(): Boolean = dynamicColorValue
+    fun setDynamicColor(enabled: Boolean) {
+        if (enabled == dynamicColorValue) return
+        dynamicColorValue = enabled
+        save(w(KEY_DYNAMIC_COLOR, enabled))
+    }
+
+    fun colorPalette(): Int = colorPaletteValue
+    fun colorPaletteName(): String = COLOR_PALETTES[colorPaletteValue.coerceIn(COLOR_PALETTES.indices)]
+    fun setColorPalette(value: Int) {
+        val next = value.coerceIn(COLOR_PALETTES.indices)
+        if (next == colorPaletteValue) return
+        colorPaletteValue = next
+        save(w(KEY_COLOR_PALETTE, next))
+    }
+
+    fun reduceMotion(): Boolean = reduceMotionValue
+    fun setReduceMotion(enabled: Boolean) {
+        if (enabled == reduceMotionValue) return
+        reduceMotionValue = enabled
+        save(w(KEY_REDUCE_MOTION, enabled))
+    }
 
     fun bootAnimation(): Boolean = bootAnimationValue
     fun setBootAnimation(enabled: Boolean) {
@@ -373,10 +530,15 @@ class Preferences(context: Context) {
         weights = KINDS.associateWith { DEFAULT_WEIGHT }.toMutableMap()
         motionScale = 1.0f
         sourceIndex = DEFAULT_SOURCE
+        onlinePlatformKeyValue = ONLINE_PLATFORM_LEVELS.first().second
+        apiProviderKeyValue = ApiProviders.ALL[DEFAULT_API].key
         bitrateIndex = DEFAULT_QUALITY
         speed = 1.0f
-        panelStyleValue = 0
         darkModeValue = true
+        themeModeValue = THEME_SYSTEM
+        dynamicColorValue = true
+        colorPaletteValue = PALETTE_VIOLET
+        reduceMotionValue = false
         bootAnimationValue = true
         tagsValue.clear()
         languagesValue = LANGUAGE_CODES.associateWith { true }.toMutableMap()
@@ -388,9 +550,10 @@ class Preferences(context: Context) {
         repeatCountValue = 1
         scope.launch {
             store.edit { p ->
-                p.remove(KEY_WEIGHTS); p.remove(KEY_MOTION); p.remove(KEY_SOURCE)
+                p.remove(KEY_WEIGHTS); p.remove(KEY_MOTION); p.remove(KEY_SOURCE); p.remove(KEY_ONLINE_PLATFORM); p.remove(KEY_API_PROVIDER)
                 p.remove(KEY_BITRATE_INDEX); p.remove(KEY_LEGACY_QUALITY); p.remove(KEY_SPEED)
                 p.remove(KEY_PANEL_STYLE); p.remove(KEY_DARK_MODE); p.remove(KEY_BOOT_ANIM)
+                p.remove(KEY_THEME_MODE); p.remove(KEY_DYNAMIC_COLOR); p.remove(KEY_COLOR_PALETTE); p.remove(KEY_REDUCE_MOTION)
                 p.remove(KEY_TAGS); p.remove(KEY_LANGUAGES)
                 p.remove(KEY_NIGHT_MODE); p.remove(KEY_LAST_VOLUME)
                 p.remove(KEY_PLAY_MODE); p.remove(KEY_SHUFFLE); p.remove(KEY_REPEAT_COUNT)
@@ -404,10 +567,15 @@ class Preferences(context: Context) {
         o.put("weights", JSONObject(weights as Map<*, *>))
         o.put("motion", motionScale.toDouble())
         o.put("source", sourceIndex)
+        o.put("platform", onlinePlatformKey())
+        o.put("api", apiProviderKey())
         o.put("bitrate", bitrateIndex)
         o.put("speed", speed.toDouble())
-        o.put("panel", panelStyleValue)
         o.put("dark", darkModeValue)
+        o.put("themeMode", themeModeValue)
+        o.put("dynamicColor", dynamicColorValue)
+        o.put("palette", colorPaletteValue)
+        o.put("reduceMotion", reduceMotionValue)
         o.put("tags", JSONArray(tagsValue))
         o.put("langs", JSONObject(languagesValue as Map<*, *>))
         // ★ 新增：播放设置
@@ -438,10 +606,24 @@ class Preferences(context: Context) {
             }
             motionScale = o.optDouble("motion", 1.0).toFloat().coerceIn(0.25f, 3.0f)
             sourceIndex = o.optInt("source", DEFAULT_SOURCE).coerceIn(0, SOURCE_LEVELS.lastIndex)
+            onlinePlatformKeyValue = normalizeOnlinePlatform(
+                o.optString("platform", SOURCE_LEVELS.getOrNull(sourceIndex)?.second ?: ONLINE_PLATFORM_LEVELS.first().second),
+            )
+            apiProviderKeyValue = ApiProviders.byKey(o.optString("api", ApiProviders.AUTO)).key
             bitrateIndex = o.optInt("bitrate", DEFAULT_QUALITY).coerceIn(0, QUALITY_LEVELS.lastIndex)
             speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 3.0f)
-            panelStyleValue = o.optInt("panel", 0).coerceIn(0, 2)
             darkModeValue = o.optBoolean("dark", true)
+            themeModeValue = if (o.has("themeMode")) {
+                o.optInt("themeMode", THEME_SYSTEM).coerceIn(THEME_SYSTEM, THEME_LIGHT)
+            } else if (o.has("dark")) {
+                if (darkModeValue) THEME_DARK else THEME_LIGHT
+            } else {
+                THEME_SYSTEM
+            }
+            darkModeValue = themeModeValue != THEME_LIGHT
+            dynamicColorValue = o.optBoolean("dynamicColor", true)
+            colorPaletteValue = o.optInt("palette", PALETTE_VIOLET).coerceIn(COLOR_PALETTES.indices)
+            reduceMotionValue = o.optBoolean("reduceMotion", false)
             tagsValue = parseTags(o.optJSONArray("tags")?.toString()).toMutableList()
             languagesValue = parseLanguages(o.optJSONObject("langs")?.toString()).toMutableMap()
             // ★ 新增：导入播放设置（旧身份码没有这几个字段时回退到默认，不报错）
@@ -452,10 +634,15 @@ class Preferences(context: Context) {
                 w(KEY_WEIGHTS, JSONObject(weights as Map<*, *>).toString()),
                 w(KEY_MOTION, motionScale),
                 w(KEY_SOURCE, sourceIndex),
+                w(KEY_ONLINE_PLATFORM, onlinePlatformKey()),
+                w(KEY_API_PROVIDER, apiProviderKey()),
                 w(KEY_BITRATE_INDEX, bitrateIndex),
                 w(KEY_SPEED, speed),
-                w(KEY_PANEL_STYLE, panelStyleValue),
                 w(KEY_DARK_MODE, darkModeValue),
+                w(KEY_THEME_MODE, themeModeValue),
+                w(KEY_DYNAMIC_COLOR, dynamicColorValue),
+                w(KEY_COLOR_PALETTE, colorPaletteValue),
+                w(KEY_REDUCE_MOTION, reduceMotionValue),
                 w(KEY_TAGS, JSONArray(tagsValue).toString()),
                 w(KEY_LANGUAGES, JSONObject(languagesValue as Map<*, *>).toString()),
                 w(KEY_PLAY_MODE, playModeValue),

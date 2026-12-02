@@ -1,0 +1,13 @@
+# Include these directives inside nginx's http { } context, not inside server { }.
+# Keep image redirects out of the upstream-call limit because search pages load
+# many covers concurrently. The inexpensive pic handler still validates IDs
+# and redirects only to Netease's image CDN.
+map $arg_type $meting_rate_key {
+    default "$binary_remote_addr:other";
+    search "$binary_remote_addr:search";
+    url "$binary_remote_addr:url";
+    lrc "$binary_remote_addr:lrc";
+    pic "";
+}
+
+limit_req_zone $meting_rate_key zone=meting_search:10m rate=5r/s;

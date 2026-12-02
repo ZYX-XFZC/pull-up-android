@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,8 +50,8 @@ import com.pullup.player.ui.theme.Typo
  * `offset_bottom = -160`，脚本 `PlayerBar.gd:3` 自证「80dp = 200px 单行」）；
  * 封面 `ART_SIZE = 120px` = 48dp、圆角 `ART_RADIUS = 14px` = 5.6dp（取整 6dp）；
  * 左内边距 18px = 7.2dp、右 25px = 10dp、行间距 26px = 10.4dp；信息列间距 6px = 2.4dp；
- * 控制组间距 12px = 4.8dp；三颗按钮 `PREV/NEXT 84px` = 33.6dp、`PLAY/PAUSE 104px` = 41.6dp
- * （`PlayerBar.gd:22-28, 79-141`）。
+ * 控制组间距 12px = 4.8dp；图标视觉框 `PREV/NEXT` = 33.6dp、`PLAY/PAUSE` = 41.6dp，
+ * 外侧点击区域统一扩到 48dp，避免小按钮难点。
  *
  * 注意：不要把这里的 80dp / 48dp / 34dp 再除一次 2.5。原稿的 `PlayerBar.gd:3` 注释写的
  * 「80dp」和 `ART_SIZE = 120.0` 是**两种单位**混在同一个文件里：前者已是 dp，后者是 px。
@@ -75,7 +76,7 @@ fun PlayerBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(BAR_HEIGHT_DP.dp)
+            .heightIn(min = BAR_HEIGHT_DP.dp)
             .clip(shape)
             .background(c.card)
             // 背板 = `AppTheme.card_box(RADIUS_SMALL)`：CARD 填充 + **2px 发丝描边 LINE**
@@ -92,8 +93,8 @@ fun PlayerBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(BAR_HEIGHT_DP.dp)
-                .padding(start = ROW_PAD_START_DP.dp, end = ROW_PAD_END_DP.dp),
+                .heightIn(min = BAR_HEIGHT_DP.dp)
+                .padding(start = ROW_PAD_START_DP.dp, end = ROW_PAD_END_DP.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(ROW_GAP_DP.dp),
         ) {
@@ -216,8 +217,8 @@ private const val PRESS_IN_MS = 90
 private const val PRESS_OUT_MS = 180
 
 /**
- * 条上的传输按钮：`flat = true` 只画图标、无底色、无 ripple；按压时缩到
- * `Motion.PRESS_SCALE`（0.88）再回弹，对应 `TransportButton.gd:41-52` 的按下/松开补间。
+ * 条上的传输按钮：视觉框只画图标、无底色、无 ripple；外层 48dp 保证触控命中，按压时
+ * 只缩放图标框到 `Motion.PRESS_SCALE`（0.88）再回弹，对应 `TransportButton.gd:41-52`。
  */
 @Composable
 private fun BarIcon(
@@ -231,13 +232,12 @@ private fun BarIcon(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) Motion.PRESS_SCALE else 1f,
-        animationSpec = tween(durationMillis = if (pressed) PRESS_IN_MS else PRESS_OUT_MS),
+        animationSpec = tween(durationMillis = PullTheme.state.animMillis(if (pressed) PRESS_IN_MS else PRESS_OUT_MS)),
         label = "barIconPress",
     )
     Box(
         modifier = Modifier
-            .size(size.dp)
-            .scale(scale)
+            .size(TOUCH_TARGET_DP.dp)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -246,10 +246,18 @@ private fun BarIcon(
             .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        IconAsset(
-            name = icon,
-            color = c.text,
-            modifier = Modifier.size((size * GLYPH_RATIO).dp),
-        )
+        Box(
+            modifier = Modifier.size(size.dp).scale(scale),
+            contentAlignment = Alignment.Center,
+        ) {
+            IconAsset(
+                name = icon,
+                color = c.text,
+                modifier = Modifier.size((size * GLYPH_RATIO).dp),
+            )
+        }
     }
 }
+
+/** 传输控件的最小点击命中区；图标框仍沿用原设计尺寸。 */
+private const val TOUCH_TARGET_DP = 48

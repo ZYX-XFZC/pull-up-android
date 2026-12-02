@@ -2,36 +2,43 @@ package com.pullup.player.data
 
 import android.content.Context
 import android.os.SystemClock
+import com.pullup.player.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
  * 音乐数据源，移植自 Godot 版 scripts/api/APIHandler.gd。
  *
- * ## 播放地址三级优先级（`getSongUrl`）
+ * ## 播放地址来源（`getSongUrl`）
  *
- * 1. **MeTing**（`api.qijieya.cn/meting/?type=url&id=`）—— 支持网易云 VIP 解析，首选。
- * 2. **vkeys 第三方**（`api.vkeys.cn/v2/music/netease?id=&quality=`）—— MeTing 无响应时兜底。
- * 3. **网易云官方**（`music.163.com/song/media/outer/url?id=xxx.mp3`）—— 终极兜底，
- *    稳定但**不解析 VIP**（VIP 歌曲只能试听）。
+ * 用户明确选择 API 时只访问所选服务；自动模式按 AWUP → MeTing → vkeys → 网易云官方尝试。
+ * vkeys 会先按歌曲 ID 获取地址；服务端 ID 路由无可播地址时，再通过曲名搜索、ID 精确匹配和
+ * `choose` 参数在 vkeys 内重试，避免把其他歌曲的地址交给播放器。
  *
  * ## 元数据 / 歌单 / 搜索
  *
- * 仍走 msapi.awup.cn（`BASE_URL`）：老接口补专辑名、时长、歌手 id，以及推荐/歌单广场/歌手歌单。
+ * 仍走 msapi.awup.cn（`BASE_URL`）：补专辑名、时长、歌手 id，以及推荐/歌单广场/歌手歌单。
  * MeTing 的回包极简（`[{name, artist, url, pic, lrc}]`），歌曲 id 藏在 url 的 query 里，
  * 所以 normalize 要从 url 里把 id 抠出来，并且容忍「单个对象」而不是数组的回包。
  */
-class MusicApi(context: Context, private val prefs: Preferences) {
+class MusicApi(
+    context: Context,
+    private val prefs: Preferences,
+    httpClient: OkHttpClient? = null,
+) {
 
     /**
      * OkHttp 客户端。
@@ -46,7 +53,7 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      * - **超时收紧**：15 秒是「等死」级别的宽容度，实测所有端点都在 1.5 秒内返回，
      *   收到 8 秒；慢的请求早失败早走兜底链，比让用户盯着转圈好。
      */
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = httpClient ?: OkHttpClient.Builder()
         .connectTimeout(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
         .readTimeout(READ_TIMEOUT_S, TimeUnit.SECONDS)
         .callTimeout(CALL_TIMEOUT_S, TimeUnit.SECONDS)
@@ -58,24 +65,34 @@ class MusicApi(context: Context, private val prefs: Preferences) {
         .build()
 
     /**
-     * 播放地址缓存：`"id@档位"` → (url, 写入时刻, 该条地址自身的寿命)。
+     * 播放地址缓存保留实际音质，避免重播时把所选档位误当成已生效的档位。
      *
      * 寿命**逐条存**是因为回包可能带 `expi`（实测 1200 秒 = 20 分钟），它是这条 CDN 地址的
      * 真实有效期；以前全表统一按 30 分钟缓存，比真实寿命还长，后 10 分钟必然 403。
      */
-    private val urlCache = HashMap<String, CachedUrl>()
+    private val urlCache = ConcurrentHashMap<String, CachedUrl>()
 
-    private data class CachedUrl(val url: String, val at: Long, val ttlMs: Long)
+    private data class CachedUrl(val result: UrlResult.Ok, val at: Long, val ttlMs: Long)
 
-    /** 本会话内已取到的歌词（歌曲 id → LRC 文本）。 */
-    private val lyricCache = HashMap<Long, String>()
+    private data class ResolvedStream(val url: String, val served: String = "", val expiSeconds: Int = 0)
+
+    /** 本会话内已取到的歌词，原文与译文一起缓存。 */
+    private val lyricCache = ConcurrentHashMap<String, Pair<String, String>>()
 
     companion object {
         const val BASE_URL = "https://msapi.awup.cn/"
         const val METING_URL = "https://api.qijieya.cn/meting/"
+        const val METING_SEARCH_URL = BuildConfig.METING_SEARCH_API_BASE_URL
+
+        /** QQ 音乐 API 的匿名/自部署兼容基址；正式包可用 -PqqMusicApiBaseUrl 覆盖。 */
+        val QQ_API_BASE_URL: String
+            get() = BuildConfig.QQ_MUSIC_API_BASE_URL.trimEnd('/').ifBlank {
+                "https://api.ygking.top/api"
+            }
 
         /** vkeys 第三方兜底接口基址。 */
         const val VKEYS_URL = "https://api.vkeys.cn/v2/music/netease"
+        const val VKEYS_SEARCH_PAGE_SIZE = 30
 
         /** 网易云官方终极兜底接口（不解析 VIP，只给试听）。 */
         const val NETEASE_OFFICIAL_URL = "https://music.163.com/song/media/outer/url?id="
@@ -116,15 +133,109 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      * MeTing 回空时退回老接口（结果没有可播 url，但播放时会按 id 再解析，照样能播）。
      */
     suspend fun search(keyword: String, limit: Int = 30): Result<List<Track>> {
+        if (prefs.sourceServer() == MusicPlatforms.QQ) return searchQq(keyword, limit)
+
+        suspend fun response(url: String): Any? = try {
+            getJson(url)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
         val enc = URLEncoder.encode(keyword, "UTF-8")
-        val meting = runCatching { getJson(metingUrl("search", enc, "&limit=$limit")) }.getOrNull()
+        // The self-hosted search adapter intentionally exposes Netease only. Keep
+        // legacy source preferences from sending an unsupported provider to it.
+        val meting = response(
+            metingUrl(
+                "search",
+                enc,
+                "&limit=$limit",
+                serverOverride = "netease",
+                baseUrl = METING_SEARCH_URL,
+            ),
+        )
         val fromMeting = metingItems(meting)
         if (fromMeting.isNotEmpty()) return Result.success(fromMeting)
 
-        val fallback = runCatching { getJson("$BASE_URL" + "search?keywords=$enc&limit=$limit") }.getOrNull()
-        val songs = normalizeSongs(payload(fallback).opt("result")?.let { asDict(it)?.opt("songs") })
-        return if (songs.isEmpty()) Result.failure(ApiException("没有找到相关歌曲"))
-        else Result.success(songs)
+        val fallback = response("$BASE_URL" + "search?keywords=$enc&limit=$limit")
+        val result = payload(fallback).optJSONObject("result")
+        val songs = normalizeSongs(result?.opt("songs"))
+        if (songs.isNotEmpty()) return Result.success(songs)
+
+        // Only a valid empty response means no matches. A failed/invalid response is retryable.
+        val validEmpty = (meting is JSONArray && meting.length() == 0) ||
+            (result != null && (result.optJSONArray("songs")?.length() == 0 || result.optInt("songCount", -1) == 0))
+        return if (validEmpty) Result.success(emptyList())
+        else Result.failure(ApiException("搜索服务暂时不可用，请检查网络后重试"))
+    }
+
+    /** QQ 音乐搜索：使用 mid 作为远程标识，不把 QQ 的 id 强行当成网易云 id。 */
+    private suspend fun searchQq(keyword: String, limit: Int): Result<List<Track>> {
+        val json = runCatching {
+            getJson(qqUrl("/search", listOf(
+                "keyword" to keyword,
+                "type" to "song",
+                "num" to limit.coerceIn(1, 60).toString(),
+                "limit" to limit.coerceIn(1, 60).toString(),
+            )))
+        }.getOrNull() as? JSONObject
+            ?: return Result.failure(ApiException("QQ 音乐搜索服务暂时不可用"))
+        val code = json.optInt("code", -1)
+        if (code != 0 && code != 200) {
+            return Result.failure(ApiException(json.optString("message", "QQ 音乐搜索失败")))
+        }
+        // ygking: {code:0,data:{list:[]}}; yakult: {code:200,items:[]};
+        // tolerate both so a self-hosted gateway can be upgraded independently.
+        val list = json.optJSONArray("items")
+            ?: json.optJSONObject("data")?.optJSONArray("list")
+            ?: json.optJSONObject("data")?.optJSONArray("items")
+            ?: JSONArray()
+        val songs = (0 until list.length()).mapNotNull { normalizeQqSong(list.optJSONObject(it)) }
+        return Result.success(songs)
+    }
+
+    private fun normalizeQqSong(raw: JSONObject?): Track? {
+        if (raw == null) return null
+        val nested = asDict(raw.opt("song")) ?: raw
+        val mid = firstNonBlank(
+            nested.optString("mid", ""),
+            nested.optString("songmid", ""),
+            nested.optString("media_mid", ""),
+        )
+        if (mid.isBlank()) return null
+        val singers = nested.optJSONArray("singer") ?: nested.optJSONArray("singers")
+        val artist = singers?.let { array ->
+            (0 until array.length()).mapNotNull {
+                val item = asDict(array.opt(it))
+                firstNonBlank(item?.optString("name", ""), item?.optString("title", ""))
+                    .takeIf(String::isNotBlank)
+            }
+                .joinToString(", ")
+        }.orEmpty().ifBlank {
+            firstNonBlank(nested.optString("singer", ""), nested.optString("artist", ""), "未知歌手")
+        }
+        val album = asDict(nested.opt("album"))
+        val albumName = album?.optString("name", "").orEmpty()
+            .ifBlank { nested.optString("album", "") }
+        val durationSeconds = nested.optInt("interval", 0).takeIf { it > 0 }
+            ?: nested.optInt("durationMs", 0).takeIf { it > 0 }?.div(1000)
+            ?: nested.optInt("duration", 0).let { if (it > 10_000) it / 1000 else it }
+        return Track(
+            id = nested.optLong("id", 0L),
+            name = firstNonBlank(nested.optString("title", ""), nested.optString("name", "未知歌曲")),
+            artist = artist,
+            album = albumName,
+            cover = firstNonBlank(
+                album?.optString("cover", ""),
+                album?.optString("pic", ""),
+                album?.optString("picUrl", ""),
+                qqCoverUrl(mid),
+            ),
+            duration = durationSeconds.coerceAtLeast(0) * 1000,
+            platform = MusicPlatforms.QQ,
+            remoteId = mid,
+        )
     }
 
     /**
@@ -132,21 +243,55 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      * MeTing 搜索结果本身没有专辑名，所以首页与搜索页都靠它回填。
      */
     suspend fun enrich(songs: List<Track>): List<Track> {
-        val ids = songs.map { it.id }.filter { it > 0 }
-        if (ids.isEmpty()) return songs
+        val qqSongs = songs.filter { it.platform == MusicPlatforms.QQ && it.remoteId.isNotBlank() }
+        val qqDetails = qqSongs.associateBy({ it.playbackKey }) { song ->
+            getQqDetail(song).getOrDefault(song)
+        }
+        val ids = songs.filter { it.platform == MusicPlatforms.NETEASE }.map { it.id }.filter { it > 0 }
+        if (ids.isEmpty()) return songs.map { qqDetails[it.playbackKey] ?: it }
         val json = runCatching { getJson("$BASE_URL" + "song/detail?ids=" + ids.joinToString(",")) }.getOrNull()
-            ?: return songs
+            ?: return songs.map { qqDetails[it.playbackKey] ?: it }
         val details = normalizeSongs(payload(json).opt("songs"))
         if (details.isEmpty()) return songs
         val byId = details.associateBy { it.id }
         return songs.map { song ->
+            qqDetails[song.playbackKey]?.let { return@map it }
             val info = byId[song.id] ?: return@map song
             song.copy(
                 album = song.album.ifEmpty { info.album },
+                // 搜索页会先显示原始结果，用户可能在 enrich 完成前就把歌曲收藏。
+                // 把详情接口给出的封面合并回来，收藏页即可在之后自动补全。
+                cover = song.cover.ifBlank { info.cover },
                 duration = if (song.duration <= 0) info.duration else song.duration,
                 artistId = if (song.artistId <= 0) info.artistId else song.artistId,
             )
         }
+    }
+
+    private suspend fun getQqDetail(track: Track): Result<Track> {
+        val mid = track.remoteId.trim().ifEmpty { return Result.success(track) }
+        val legacy = runCatching { getJson(qqUrl("/song/detail", listOf("mid" to mid, "songmid" to mid))) }.getOrNull() as? JSONObject
+        val json = if (legacy?.optInt("code", -1) in listOf(0, 200)) legacy else
+            runCatching { getJson(qqUrl("/getSongInfo", listOf("songmid" to mid, "mid" to mid))) }.getOrNull() as? JSONObject
+        if (json == null || json.optInt("code", 0) !in listOf(0, 200)) return Result.success(track)
+        val data = json.optJSONObject("data")?.let { it.optJSONObject("song") ?: it }
+            ?: json.optJSONObject("song")
+            ?: return Result.success(track)
+        val singers = data.optJSONArray("singer")
+        val artist = singers?.let { array ->
+            (0 until array.length()).mapNotNull { array.optJSONObject(it)?.optString("name", "")?.takeIf(String::isNotBlank) }
+                .joinToString(", ")
+        }.orEmpty().ifBlank { track.artist }
+        val album = asDict(data.opt("album"))
+        return Result.success(track.copy(
+            id = data.optLong("id", track.id),
+            name = data.optString("title", track.name),
+            artist = artist,
+            album = album?.optString("name", track.album).orEmpty().ifBlank { track.album },
+            duration = (data.optInt("interval", 0).takeIf { it > 0 }
+                ?: track.duration / 1000).coerceAtLeast(0) * 1000,
+            cover = track.cover.ifBlank { firstNonBlank(album?.optString("cover", ""), album?.optString("pic", ""), qqCoverUrl(mid)) },
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -165,44 +310,125 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      *
      * - **MeTing 走 302**：`type=url` 端点回 302 重定向到 CDN 直链。这里用**不跟随重定向**的
      *   临时 client 主动读 `Location` 头，拿到真实 CDN URL 再缓存 —— 避免每次播放都撞一次跳转。
-     * - **vkeys 走 JSON**：回包 `{code:200, data:{url:"...", level:"..."}}`，用短超时（5 秒）避免挂起。
+     * - **vkeys v2 走 JSON**：回包 `{code:200, data:{url:"...", quality:"...", kbps:"..."}}`；
+     *   `link` 是歌曲详情页，不能作为音频流。用短超时（5 秒）避免挂起。
      * - **官方 API 直接拼 URL**：无需请求，交给 Media3 跟随重定向。VIP 歌曲会自动降级到试听。
      * - 所有源的失败（超时、解析失败、URL 为空）都静默吞掉，进入下一级。
      *
-     * @param qualityKey 音质档位标识（[Quality.LEVELS] 的 key）。MeTing 忽略它，vkeys 用它换算成 `quality=8/12/16`。
+     * @param qualityKey 音质档位标识（[Quality.LEVELS] 的 key）。MeTing 忽略它，vkeys v2 用它映射 `quality=1..9`。
      * @param knownStream MeTing 搜索时预取的代理地址，仅当三级都失败时提示用（一般用不上）。
      */
     suspend fun getSongUrl(
         songId: Long,
         qualityKey: String = Quality.EXHIGH,
         knownStream: String = "",
+        track: Track? = null,
     ): UrlResult {
+        if (track?.platform == MusicPlatforms.QQ) {
+            return getQqSongUrl(track, qualityKey)
+        }
         if (songId <= 0) return UrlResult.Fail("歌曲 ID 无效")
 
-        val key = "$songId@$qualityKey"
-        cachedUrl(key)?.let { return UrlResult.Ok(it) }
+        // API 选择参与缓存键，切换 API 后不会复用旧 API 的直链。
+        val provider = prefs.apiProviderKey()
+        val key = "$songId@$provider@$qualityKey"
+        cachedUrl(key)?.let { return it }
 
-        // ── 优先级 1：MeTing（支持 VIP） ─────────────────────────────────────
+        fun remember(url: String, served: String = "", expiSeconds: Int = 0): UrlResult.Ok {
+            val result = UrlResult.Ok(secureUrl(url), served)
+            rememberUrl(key, result, expiSeconds)
+            return result
+        }
+
+        // 明确选择 API 时只访问该 API，避免界面显示的 API 与实际播放来源不一致。
+        when (provider) {
+            ApiProviders.METING -> {
+                val url = tryMetingUrl(songId)
+                    ?: return UrlResult.Fail("MeTing API 暂时不可用")
+                return remember(url)
+            }
+            ApiProviders.AWUP -> {
+                val resolved = tryAwupUrl(songId, qualityKey)
+                    ?: return UrlResult.Fail("AWUP API 暂时不可用")
+                return remember(resolved.url, resolved.served, resolved.expiSeconds)
+            }
+            ApiProviders.VKEYS -> {
+                val resolved = tryVkeysUrl(songId, qualityKey, track)
+                    ?: return UrlResult.Fail("vkeys API 暂时不可用")
+                return remember(resolved.url, resolved.served, resolved.expiSeconds)
+            }
+            ApiProviders.OFFICIAL -> {
+                return remember(NETEASE_OFFICIAL_URL + songId + ".mp3")
+            }
+        }
+
+        // AWUP 是本轮实测唯一会回报实际档位的 API，只用于网易云 ID。
+        if (prefs.sourceServer() == "netease") {
+            val awup = tryAwupUrl(songId, qualityKey)
+            if (awup != null) return remember(awup.url, awup.served, awup.expiSeconds)
+        }
+
+        // ── 优先级 2：MeTing（支持 VIP） ─────────────────────────────────────
         val metingUrl = tryMetingUrl(songId)
         if (metingUrl != null) {
-            val secure = secureUrl(metingUrl)
-            rememberUrl(key, secure, 0)
-            return UrlResult.Ok(secure, "meting")
+            return remember(metingUrl)
         }
 
-        // ── 优先级 2：vkeys 第三方 ───────────────────────────────────────────
-        val vkeys = tryVkeysUrl(songId, qualityKey)
+        // ── 优先级 3：vkeys 第三方 ───────────────────────────────────────────
+        val vkeys = tryVkeysUrl(songId, qualityKey, track)
         if (vkeys != null) {
-            val (url, served) = vkeys
-            val secure = secureUrl(url)
-            rememberUrl(key, secure, 0)
-            return UrlResult.Ok(secure, served)
+            return remember(vkeys.url, vkeys.served, vkeys.expiSeconds)
         }
 
-        // ── 优先级 3：网易云官方（终极兜底，不解析 VIP） ────────────────────
+        // ── 优先级 4：网易云官方（终极兜底，不解析 VIP） ────────────────────
         val official = NETEASE_OFFICIAL_URL + songId + ".mp3"
-        rememberUrl(key, official, 0)
-        return UrlResult.Ok(official, "standard")
+        return remember(official)
+    }
+
+    /** Track-aware overload used by the player so QQ mid values never pass through Long. */
+    suspend fun getSongUrl(
+        track: Track,
+        qualityKey: String = Quality.EXHIGH,
+        knownStream: String = "",
+    ): UrlResult = getSongUrl(track.id, qualityKey, knownStream, track)
+
+    private suspend fun getQqSongUrl(track: Track, qualityKey: String): UrlResult {
+        val mid = track.remoteId.trim().ifEmpty { return UrlResult.Fail("QQ 音乐歌曲标识无效") }
+        val cacheKey = "${track.playbackKey}@qq@$qualityKey"
+        cachedUrl(cacheKey)?.let { return it }
+        val quality = qqQuality(qualityKey)
+        val json = runCatching {
+            getJson(qqUrl("/song/url", listOf("mid" to mid, "quality" to quality)))
+        }.getOrNull() as? JSONObject
+        val legacyUrl = if (json?.optInt("code", -1) == 0 || json?.optInt("code", -1) == 200) {
+            findPlayableUrl(json, mid)
+        } else null
+        // yakult-green-tea/qq-music-api uses /getMusicPlay/{mid} and returns
+        // either data.playUrl, data.url, or a map keyed by the mid.
+        val url = legacyUrl ?: runCatching {
+            val qualityName = when (qualityKey) {
+                Quality.STANDARD -> "128"
+                Quality.HIGHER, Quality.EXHIGH -> "best"
+                Quality.LOSSLESS, Quality.HIRES -> "flac"
+                else -> "best"
+            }
+            val modern = getJson(qqUrl("/getMusicPlay/$mid", listOf("quality" to qualityName)))
+            findPlayableUrl(modern, mid)
+        }.getOrNull()
+            ?: return UrlResult.Fail("QQ 音乐暂时没有可播放地址")
+        val result = UrlResult.Ok(secureUrl(url))
+        rememberUrl(cacheKey, result, 0)
+        return result
+    }
+
+    private fun qqQuality(key: String): String = when (key) {
+        Quality.STANDARD -> "128"
+        Quality.HIGHER, Quality.EXHIGH -> "320"
+        Quality.LOSSLESS, Quality.HIRES -> "flac"
+        Quality.JYEFFECT -> "atmos_2"
+        Quality.SKY -> "atmos_51"
+        Quality.JYMASTER -> "master"
+        else -> "320"
     }
 
     /**
@@ -242,53 +468,157 @@ class MusicApi(context: Context, private val prefs: Preferences) {
         }.getOrNull()
     }
 
+    /** AWUP 网易云播放接口：只把服务端实际回报的 level 用作当前音质。 */
+    private suspend fun tryAwupUrl(songId: Long, qualityKey: String): ResolvedStream? = withContext(Dispatchers.IO) {
+        val url = "${BASE_URL}song/url/v1?id=$songId&level=$qualityKey"
+        runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) PullUp/1.0")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string()?.trim().orEmpty()
+                if (body.isEmpty() || !body.startsWith("{")) return@use null
+                val json = JSONObject(body)
+                if (json.optInt("code", 0) != 200) return@use null
+                val data = json.optJSONArray("data")?.optJSONObject(0)
+                    ?: json.optJSONObject("data")
+                    ?: return@use null
+                val streamUrl = data.optString("url", "")
+                    .takeIf { it.startsWith("http", ignoreCase = true) }
+                    ?: return@use null
+                val served = data.optString("level", "")
+                    .takeIf { it.isNotBlank() && it != "null" }
+                    .orEmpty()
+                ResolvedStream(streamUrl, served, data.optInt("expi", 0).coerceAtLeast(0))
+            }
+        }.getOrNull()
+    }
+
     /**
-     * 优先级 2：vkeys 第三方兜底。
+     * vkeys 播放地址。先使用文档的 ID 请求；若服务未返回可播放地址，则在该服务内按曲名
+     * 搜索，找到 ID 完全一致的候选后再通过 `choose` 获取地址。
      *
-     * 请求 `api.vkeys.cn/v2/music/netease?id=xxx&quality=<8|12|16>`，回包：
+     * ID 请求为 `api.vkeys.cn/v2/music/netease?id=xxx&quality=<1..9>`，成功回包：
      * ```json
-     * { "code": 200, "data": { "url": "https://...", "level": "exhigh", ... } }
+     * { "code": 200, "data": { "url": "https://...", "quality": "HQ极高（320k）", "kbps": "320kbps", ... } }
      * ```
      *
-     * 用**独立短超时 client**（3s 连接 / 4s 读 / 5s 总）：它的角色是「MeTing 死了之后
-     * 快速接手」，不能把用户卡在转圈上。
+     * ID 路由缺少 URL 时，通过文档的 `word`、`page`、`num` 搜索参数取候选；只有找到目标
+     * 歌曲的完全相同 ID，才把候选序号传给 `choose`。选曲回包的 ID 也必须再次匹配。
      *
-     * 返回 `(url, served)` —— `served` 是服务端实际下发的档位（vkeys 若无该字段，
-     * 就用请求的档位代替）。
+     * 使用独立短超时 client。任何失败都只返回 null；显式选择 vkeys 时不会静默切换其他 API。
      */
-    private suspend fun tryVkeysUrl(songId: Long, qualityKey: String): Pair<String, String>? =
+    private suspend fun tryVkeysUrl(
+        songId: Long,
+        qualityKey: String,
+        track: Track?,
+    ): ResolvedStream? =
         withContext(Dispatchers.IO) {
             val vkeysQuality = Quality.vkeysQuality(qualityKey)
-            val url = "$VKEYS_URL?id=$songId&quality=$vkeysQuality"
-            runCatching {
-                val shortClient = client.newBuilder()
-                    .connectTimeout(3, TimeUnit.SECONDS)
-                    .readTimeout(4, TimeUnit.SECONDS)
-                    .callTimeout(5, TimeUnit.SECONDS)
-                    .build()
+            val shortClient = client.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
+                .build()
+
+            fun fetch(params: List<Pair<String, String>>): JSONObject? {
+                val url = VKEYS_URL.toHttpUrl().newBuilder().apply {
+                    params.forEach { (name, value) -> addQueryParameter(name, value) }
+                }.build()
                 val request = Request.Builder()
                     .url(url)
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) PullUp/1.0")
                     .build()
-                shortClient.newCall(request).execute().use { response ->
+                return shortClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use null
                     val body = response.body?.string()?.trim().orEmpty()
                     if (body.isEmpty() || !body.startsWith("{")) return@use null
-                    val json = JSONObject(body)
-                    if (json.optInt("code", 0) != 200) return@use null
-                    val data = json.optJSONObject("data") ?: return@use null
-                    // 容错两种字段名：url（主）/ link（备用）
-                    val streamUrl = data.optString("url", "")
-                        .takeIf { it.isNotBlank() && it != "null" }
-                        ?: data.optString("link", "")
-                            .takeIf { it.isNotBlank() && it != "null" }
-                        ?: return@use null
-                    val served = data.optString("level", "")
-                        .takeIf { it.isNotBlank() }
-                        ?: qualityKey
-                    streamUrl to served
+                    JSONObject(body)
                 }
-            }.getOrNull()
+            }
+
+            fun parseStream(json: JSONObject?, expectedId: Long): ResolvedStream? {
+                val data = json?.optJSONObject("data") ?: return null
+                if (data.optLong("id", -1L) != expectedId) return null
+                // v2's `link` is the song page; only `url` points to playable audio.
+                val streamUrl = data.optString("url", "")
+                    .takeIf {
+                        it.startsWith("https://", ignoreCase = true) ||
+                            it.startsWith("http://", ignoreCase = true)
+                    }
+                    ?: return null
+                val served = ApiQualityCapabilities.vkeysServedLevel(
+                    quality = data.optString("quality", ""),
+                    kbps = data.optString("kbps", ""),
+                )
+                return ResolvedStream(streamUrl, served, data.optInt("expi", 0).coerceAtLeast(0))
+            }
+
+            fun qualityRejected(json: JSONObject?): Boolean =
+                json != null && json.optInt("code", 0) != 200 &&
+                    json.optString("message").contains("quality", ignoreCase = true)
+
+            try {
+                val direct = fetch(
+                    listOf("id" to songId.toString(), "quality" to vkeysQuality.toString()),
+                )
+                parseStream(direct, songId)?.let { return@withContext it }
+                if (qualityRejected(direct) && vkeysQuality != 3) {
+                    val downgraded = fetch(listOf("id" to songId.toString(), "quality" to "3"))
+                    parseStream(downgraded, songId)?.let { return@withContext it }
+                }
+
+                val title = track?.name?.trim().orEmpty()
+                if (title.isBlank()) return@withContext null
+                val artist = track?.artist?.trim().orEmpty()
+                val searchTerms = listOf("$title $artist".trim(), title).distinct()
+
+                for (term in searchTerms) {
+                    val initialSearch = fetch(
+                            listOf(
+                                "word" to term,
+                                "page" to "1",
+                                "num" to VKEYS_SEARCH_PAGE_SIZE.toString(),
+                                "quality" to vkeysQuality.toString(),
+                            ),
+                        )
+                    val searches = buildList {
+                        add(vkeysQuality to initialSearch)
+                        if (qualityRejected(initialSearch) && vkeysQuality != 3) {
+                            add(3 to fetch(listOf(
+                                "word" to term,
+                                "page" to "1",
+                                "num" to VKEYS_SEARCH_PAGE_SIZE.toString(),
+                                "quality" to "3",
+                            )))
+                        }
+                    }
+                    for ((quality, search) in searches) {
+                        val candidates = search?.optJSONArray("data") ?: continue
+                        val choiceIndex = (0 until candidates.length()).firstOrNull { index ->
+                            candidates.optJSONObject(index)?.optLong("id", -1L) == songId
+                        } ?: continue
+
+                        val chosen = fetch(
+                            listOf(
+                                "word" to term,
+                                "page" to "1",
+                                "num" to VKEYS_SEARCH_PAGE_SIZE.toString(),
+                                "choose" to (choiceIndex + 1).toString(),
+                                "quality" to quality.toString(),
+                            ),
+                        )
+                        parseStream(chosen, songId)?.let { return@withContext it }
+                    }
+                }
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
         }
 
     /**
@@ -301,7 +631,14 @@ class MusicApi(context: Context, private val prefs: Preferences) {
         urlCache.keys.filter { it.startsWith("$songId@") }.forEach { urlCache.remove(it) }
     }
 
-    private fun cachedUrl(key: String): String? {
+    fun invalidateSongUrl(track: Track) {
+        if (track.local) return
+        val prefix = "${track.playbackKey}@"
+        urlCache.keys.filter { it.startsWith(prefix) || (track.platform == MusicPlatforms.NETEASE && it.startsWith("${track.id}@")) }
+            .forEach { urlCache.remove(it) }
+    }
+
+    private fun cachedUrl(key: String): UrlResult.Ok? {
         val entry = urlCache[key] ?: return null
         // 逐条按自己的寿命判过期；ttl 为 0（MeTing/vkeys 兜底那类没有 expi 的）用默认值。
         val ttl = if (entry.ttlMs > 0) entry.ttlMs else URL_CACHE_TTL_MS
@@ -309,7 +646,7 @@ class MusicApi(context: Context, private val prefs: Preferences) {
             urlCache.remove(key)
             return null
         }
-        return entry.url
+        return entry.result
     }
 
     /**
@@ -318,9 +655,9 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      * [servedExpiSeconds] 是回包自带的 `expi`（秒）。真实寿命要留出安全余量 —— 直接按整段
      * 缓存会在到期边缘拿到刚失效的地址，所以打八折，宁可多解析一次也不要播到一半 403。
      */
-    private fun rememberUrl(key: String, url: String, servedExpiSeconds: Int) {
+    private fun rememberUrl(key: String, result: UrlResult.Ok, servedExpiSeconds: Int) {
         val ttl = if (servedExpiSeconds > 0) servedExpiSeconds * 1000L * 8 / 10 else URL_CACHE_TTL_MS
-        urlCache[key] = CachedUrl(url, SystemClock.elapsedRealtime(), ttl)
+        urlCache[key] = CachedUrl(result, SystemClock.elapsedRealtime(), ttl)
     }
 
     // -----------------------------------------------------------------------
@@ -336,9 +673,15 @@ class MusicApi(context: Context, private val prefs: Preferences) {
      * **非网易云音源**去查网易云 id 时会回一句带时间戳的占位符
      * 「[00:00.00]这似乎是一首纯音乐呢，请尽情欣赏它吧！」——它会被解析成真歌词显示出来。
      */
-    suspend fun getLyric(songId: Long): Result<Pair<String, String>> {
+    suspend fun getLyric(songId: Long): Result<Pair<String, String>> =
+        getLyric(Track(id = songId, platform = MusicPlatforms.NETEASE))
+
+    suspend fun getLyric(track: Track): Result<Pair<String, String>> {
+        if (track.platform == MusicPlatforms.QQ) return getQqLyric(track)
+        val songId = track.id
         if (songId <= 0) return Result.failure(ApiException("歌曲 ID 无效"))
-        lyricCache[songId]?.let { return Result.success(it to "") }
+        val cacheKey = track.playbackKey
+        lyricCache[cacheKey]?.let { return Result.success(it) }
 
         // 第 0 级：设置里的音源。
         var text = fetchLyricText(metingUrl("lrc", songId.toString()))
@@ -349,8 +692,9 @@ class MusicApi(context: Context, private val prefs: Preferences) {
         if (isUsable(text)) {
             val real = stripPlaceholderLines(text)
             if (real.isNotBlank()) {
-                lyricCache[songId] = real
-                return Result.success(real to "")
+                val result = real to ""
+                lyricCache[cacheKey] = result
+                return Result.success(result)
             }
         }
 
@@ -362,8 +706,27 @@ class MusicApi(context: Context, private val prefs: Preferences) {
         val translated = asDict(obj?.opt("tlyric"))?.optString("lyric", "").orEmpty()
         val real = stripPlaceholderLines(lyric)
         if (real.isBlank()) return Result.failure(ApiException("暂无歌词"))
-        lyricCache[songId] = real
-        return Result.success(real to translated)
+        val result = real to translated
+        lyricCache[cacheKey] = result
+        return Result.success(result)
+    }
+
+    private suspend fun getQqLyric(track: Track): Result<Pair<String, String>> {
+        val mid = track.remoteId.trim().ifEmpty { return Result.failure(ApiException("QQ 音乐歌曲标识无效")) }
+        val cacheKey = track.playbackKey
+        lyricCache[cacheKey]?.let { return Result.success(it) }
+        val json = runCatching { getJson(qqUrl("/lyric", listOf("mid" to mid, "songmid" to mid))) }.getOrNull() as? JSONObject
+        val legacyData = json?.optJSONObject("data")
+        val modern = if (json == null || json.optInt("code", -1) !in listOf(0, 200) || legacyData == null) {
+            runCatching { getJson(qqUrl("/getLyric", listOf("songmid" to mid))) }.getOrNull() as? JSONObject
+        } else null
+        val data = legacyData ?: modern?.optJSONObject("data")?.let { it.optJSONObject("lyric") ?: it }
+        if (data == null) return Result.failure(ApiException("QQ 音乐歌词服务暂时不可用"))
+        val lyric = firstNonBlank(data.optString("lyric", ""), data.optString("content", "")).trim()
+        if (lyric.isBlank()) return Result.failure(ApiException("暂无歌词"))
+        val result = lyric to data.optString("trans", "")
+        lyricCache[cacheKey] = result
+        return Result.success(result)
     }
 
     private suspend fun fetchLyricText(url: String): String =
@@ -574,9 +937,44 @@ class MusicApi(context: Context, private val prefs: Preferences) {
     // -----------------------------------------------------------------------
 
     /** 拼 MeTing 请求：音源取自设置（默认网易云）；serverOverride 用来强制某个音源（歌词逐级回退）。 */
-    private fun metingUrl(type: String, id: String, extra: String = "", serverOverride: String = ""): String {
+    private fun metingUrl(
+        type: String,
+        id: String,
+        extra: String = "",
+        serverOverride: String = "",
+        baseUrl: String = METING_URL,
+    ): String {
         val server = serverOverride.ifEmpty { prefs.sourceServer() }
-        return "$METING_URL?server=$server&type=$type&id=$id$extra"
+        return "$baseUrl?server=$server&type=$type&id=$id$extra"
+    }
+
+    private fun qqUrl(path: String, params: List<Pair<String, String>> = emptyList()): String {
+        val builder = "$QQ_API_BASE_URL${if (path.startsWith('/')) path else "/$path"}".toHttpUrl().newBuilder()
+        params.forEach { (name, value) -> builder.addQueryParameter(name, value) }
+        return builder.build().toString()
+    }
+
+    private fun qqCoverUrl(mid: String): String = qqUrl("/song/cover", listOf("mid" to mid, "size" to "300"))
+
+    private fun firstNonBlank(vararg values: String?): String =
+        values.firstOrNull { it?.isNotBlank() == true }.orEmpty()
+
+    /** Extract a direct audio URL from both published QQ API response shapes. */
+    private fun findPlayableUrl(value: Any?, mid: String): String? = when (value) {
+        is JSONObject -> {
+            val direct = listOf("url", "playUrl", "play_url", "audioUrl", "audio_url")
+                .asSequence()
+                .map { value.optString(it, "") }
+                .firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            direct ?: value.optJSONObject("data")?.let { findPlayableUrl(it, mid) }
+                ?: value.opt(mid)?.let { findPlayableUrl(it, mid) }
+                ?: value.optJSONArray("data")?.let { findPlayableUrl(it, mid) }
+        }
+        is JSONArray -> (0 until value.length()).asSequence()
+            .mapNotNull { findPlayableUrl(value.opt(it), mid) }
+            .firstOrNull()
+        is String -> value.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        else -> null
     }
 
     /**

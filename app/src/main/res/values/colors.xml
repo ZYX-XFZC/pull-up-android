@@ -2,4 +2,5 @@
 <resources>
     <color name="canvas">#FF0D0F13</color>
     <color name="accent">#FFBCEB69</color>
+    <color name="ic_launcher_background">#FFB7F35A</color>
 </resources>

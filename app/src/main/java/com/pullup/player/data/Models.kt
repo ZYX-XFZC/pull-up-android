@@ -23,6 +23,10 @@ data class Track(
     /** MeTing 回包带的歌词地址。 */
     val lrc: String = "",
     val source: String = "",
+    /** 音乐平台。旧 JSON 没有该字段时默认为网易云，保持已有收藏/历史可读。 */
+    val platform: String = MusicPlatforms.NETEASE,
+    /** 平台原生歌曲标识。网易云默认使用旧的 numeric [id]；QQ 使用 string mid。 */
+    val remoteId: String = "",
     /** 本地导入的文件（负 id，落在应用私有目录）。 */
     val local: Boolean = false,
     /** 本地文件的绝对路径；远程歌曲为空。 */
@@ -34,8 +38,45 @@ data class Track(
 ) {
     val durationStr: String get() = formatDuration(duration)
 
-    /** 列表复用/比较用：同名同歌手同专辑视为同一首。 */
-    val identity: String get() = "$id@$name@$artist"
+    /** 当前平台的原生标识，兼容旧的网易云 Track(id=...)。 */
+    val resolvedRemoteId: String
+        get() = remoteId.trim().ifEmpty { id.takeIf { it != 0L }?.toString().orEmpty() }
+
+    val hasRemoteIdentity: Boolean
+        get() = !local && resolvedRemoteId.isNotBlank()
+
+    /**
+     * 列表复用/比较用。远程歌曲以平台原生身份为准；本地歌曲以应用私有文件路径为准，
+     * 因为本地导入 ID 是由文件名哈希生成的，可能碰撞，也不能冒充远程平台 ID。
+     */
+    val identity: String
+        get() = if (local && path.isNotBlank()) {
+            "local@${java.io.File(path).absolutePath}"
+        } else {
+            "$platform@$resolvedRemoteId@$name@$artist"
+        }
+
+    /**
+     * 播放器实例内的稳定键：本地文件必须带路径，远程曲目必须包含平台，避免网易云 id
+     * 与 QQ mid/数字 id 发生碰撞。老网易云 Track 保持数字 key，兼容已有会话与外部媒体回调。
+     */
+    val playbackKey: String
+        get() = when {
+            local && path.isNotBlank() -> "local:${java.io.File(path).absolutePath}"
+            platform == MusicPlatforms.NETEASE && remoteId.isBlank() -> id.toString()
+            else -> "$platform:$resolvedRemoteId"
+        }
+}
+
+/** 在线曲库平台。数值/字符串 ID 不应跨平台复用。 */
+object MusicPlatforms {
+    const val NETEASE = "netease"
+    const val QQ = "tencent"
+
+    fun normalize(value: String?): String = when (value?.trim()?.lowercase()) {
+        QQ, "qq", "qqmusic" -> QQ
+        else -> NETEASE
+    }
 }
 
 /** 毫秒 → "m:ss"。等价于 APIHandler.format_duration()。 */
@@ -104,6 +145,8 @@ fun Track.toJson(): JSONObject = JSONObject().apply {
     if (stream.isNotEmpty()) put("stream", stream)
     if (lrc.isNotEmpty()) put("lrc", lrc)
     if (source.isNotEmpty()) put("source", source)
+    if (platform != MusicPlatforms.NETEASE) put("platform", MusicPlatforms.normalize(platform))
+    if (remoteId.isNotBlank()) put("remote_id", remoteId)
     if (local) put("local", true)
     if (path.isNotEmpty()) put("path", path)
 }
@@ -119,6 +162,8 @@ fun trackFromJson(o: JSONObject): Track = Track(
     stream = o.optString("stream", ""),
     lrc = o.optString("lrc", ""),
     source = o.optString("source", ""),
+    platform = MusicPlatforms.normalize(o.optString("platform", MusicPlatforms.NETEASE)),
+    remoteId = o.optString("remote_id", o.optString("mid", "")),
     local = o.optBoolean("local", false),
     path = o.optString("path", ""),
 )

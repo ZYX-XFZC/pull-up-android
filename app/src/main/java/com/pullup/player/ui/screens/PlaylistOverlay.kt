@@ -1,28 +1,35 @@
 package com.pullup.player.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pullup.player.data.PlaylistKind
 import com.pullup.player.data.Playlists
 import com.pullup.player.data.TextGuard
 import com.pullup.player.data.Track
@@ -30,12 +37,14 @@ import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
 import com.pullup.player.ui.components.ActionButton
 import com.pullup.player.ui.components.DetailQueueBar
+import com.pullup.player.ui.components.EmptyState
 import com.pullup.player.ui.components.MessageCard
 import com.pullup.player.ui.components.RoundIconButton
 import com.pullup.player.ui.components.SongRow
 import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
+import com.pullup.player.ui.theme.pullShape
 
 // ---------------------------------------------------------------------------
 // 与 `SubScreen.gd` / `PlaylistScreen.gd` 对齐的几何（画布 1080px = 432dp，
@@ -61,28 +70,7 @@ private const val LIST_GAP_DP = 2.4
 /** `PlaylistScreen.gd:29` `_play_all.custom_minimum_size = Vector2(0, 120)` → 48dp。 */
 private const val BUTTON_HEIGHT_DP = 48
 
-/**
- * 歌单详情整页浮层，移植自 `scripts/ui/PlaylistScreen.gd`（`extends SubScreen`）。
- *
- * 骨架逐项照抄 `SubScreen.gd:121-183`：`Backdrop`(色 `BG`) → `Margin`（左右 `PAD_SCREEN`、
- * 上 64px、下 `PAD_SCREEN`）→ `Column`(间距 22px) → `TopBar`（返回圆钮 96×96 + 标题）→
- * 副标题 → `Scroll`(`EXPAND_FILL`) → `content` `VBox`(间距 12px)。所以 **TopBar 与副标题
- * 不随内容滚动**，只有下面的播放按钮 / 空态 / 曲目列表滚动（原版 `Scroll` 只包住 `content`）。
- *
- * 标题与副标题（`PlaylistScreen.gd:56-61`）：
- * - `title_label.text = TextGuard.mask(歌单名，缺省 "歌单")`：歌单名可能来自接口，屏蔽词在这一层挡掉。
- * - `subtitle_label` = `["%d 首"]`，私密时追加 `私密`，最后追加 `点「播放全部」把整个歌单排进队列`，
- *   三段用 ` · ` 连接（非私密时中间那段整段消失，不是留空）。
- * - 数字是 `Blacklist.filter_songs` **之后**的条数，「播放全部」与行点击都传这份过滤后的列表。
- *
- * 本层自带不透明底色 —— 它盖在壳层之上，身后没有任何可依赖的底。
- * 关闭走 `LocalShell.current.handleBack()`（弹栈顶），而不是一个回调参数：
- * 签名里没有 close 回调，且 `handleBack` 弹的正是「最上面那一层」。
- *
- * 两条 Kotlin 侧**多出来**、原版没有的行为（不在本次还原范围内，保留原样）：
- * - 长按行弹 `SongActionSheet`（原版 `PlaylistScreen.gd:85-91` 的 `_make_row` 只连了 `tapped`）。
- * - 行右侧的「+」加进播放列表（用户 m05292 项⑤⑥）。
- */
+/** 歌单详情。自建歌单支持管理曲目；播放队列与歌单内容独立。 */
 @Composable
 fun PlaylistOverlay(playlistId: String) {
     val app = LocalApp.current
@@ -106,12 +94,29 @@ fun PlaylistOverlay(playlistId: String) {
     val songs = remember(playlist, blacklist) {
         app.blacklist.filterSongs(playlist?.songs ?: emptyList())
     }
+    val canManage = playlist?.kind == PlaylistKind.USER &&
+        (!app.playlists.needsPassword(playlistId) || app.playlists.isUnlocked(playlistId))
+    var managing by remember(playlistId) { mutableStateOf(false) }
+    var pendingRemoval by remember(playlistId) { mutableStateOf<Track?>(null) }
+    val editing = managing && canManage
+    val displayedSongs = if (editing) playlist?.songs.orEmpty() else songs
+    BackHandler(enabled = editing && pendingRemoval == null) { managing = false }
+
+    // 重复接口条目使用出现次数补足 key；移除其它歌曲时，其余行仍保留自身状态。
+    val keyedSongs = remember(displayedSongs) {
+        val occurrences = mutableMapOf<String, Int>()
+        displayedSongs.map { song ->
+            val occurrence = occurrences.getOrDefault(song.identity, 0)
+            occurrences[song.identity] = occurrence + 1
+            "${song.identity}#$occurrence" to song
+        }
+    }
 
     val title = TextGuard.mask(playlist?.name ?: "歌单")
     val subtitle = buildString {
-        append(songs.size).append(" 首")
+        append(displayedSongs.size).append(" 首")
         if (playlist?.isPrivate == true) append(" · 私密")
-        append(" · 点「播放全部」把整个歌单排进队列")
+        append(if (editing) " · 移出歌曲只会更改歌单" else " · 点「播放全部」把整个歌单排进队列")
     }
 
     // 点歌/播放全部都是同一条链：排进队列 → 收掉本层 → 开播放页（原版 play_song/close/open_player）。
@@ -146,7 +151,7 @@ fun PlaylistOverlay(playlistId: String) {
             RoundIconButton(
                 icon = "chevron_down",
                 contentDescription = "返回",
-                onClick = { shell.handleBack() },
+                onClick = { if (editing) managing = false else shell.handleBack() },
             )
             Text(
                 text = title,
@@ -157,54 +162,75 @@ fun PlaylistOverlay(playlistId: String) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (canManage && !playlist?.songs.isNullOrEmpty()) {
+                TextButton(onClick = { managing = !managing }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(if (editing) "完成" else "管理歌曲", color = c.accentHi, fontSize = Typo.SUB.sp)
+                }
+            }
         }
 
         // ---- 副标题（原版 `subtitle_label`：FONT_META/TEXT_DIM、AUTOWRAP_WORD_SMART）----
         Text(text = subtitle, color = c.textDim, fontSize = Typo.META.sp)
 
-        // ---- Scroll → content VBox（原版 separation 12px → 4.8dp）----
-        // 顶部补 ROW_GAP，补齐「Column separation 只出现在相邻子项之间」的缺口
-        // （副标题与第一项之间原版也有 12px）。
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(top = ROW_GAP_DP.dp),
-            verticalArrangement = Arrangement.spacedBy(ROW_GAP_DP.dp),
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(top = ROW_GAP_DP.dp, bottom = ROW_GAP_DP.dp),
+            verticalArrangement = Arrangement.spacedBy(LIST_GAP_DP.dp),
         ) {
-            // content 里按原版顺序摆：「播放全部」→ 空态标签 → 曲目列表；
-            // 前两者由 `visible` 互斥（`PlaylistScreen.gd:25-47` 建，`:62-63` 切换）。
-            // Compose 没有「隐藏但占位」的容器，`visible = false` 的写法只能落成 `if`。
-            if (songs.isEmpty()) {
-                // 原版 `Card.make_message` 是 140px(56dp) 高、`FONT_BODY`/`TEXT_DIM` 的居中 Label；
-                // Kotlin 侧没有等价组件（`MessageCard` 是带发丝描边的卡片，见 `Components.kt:70`），
-                // 按项目既有口径（`COMPOSE_CONVENTIONS.md` 的空态统一用 `MessageCard`）沿用。
-                MessageCard("这个歌单还没有歌")
+            if (displayedSongs.isEmpty()) {
+                item(key = "empty") {
+                    if (canManage) {
+                        EmptyState(
+                            icon = "add",
+                            title = if (playlist?.songs.isNullOrEmpty()) "这个歌单还没有歌" else "当前没有可显示的歌曲",
+                            hint = "搜索歌曲后长按，选择「添加到歌单」",
+                            actionText = "搜索歌曲",
+                            onAction = { shell.goSearch() },
+                        )
+                    } else {
+                        MessageCard(if (playlist == null) "找不到这个歌单" else "这个歌单还没有歌")
+                    }
+                }
             } else {
-                ActionButton(
-                    text = "▶  播放全部",
-                    primary = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(BUTTON_HEIGHT_DP.dp),
-                    onClick = { playAndOpen(songs.first(), songs) },
-                )
-
-                // 等价原版 `_list` 这个 VBoxContainer：它自己的 separation 是 6px→2.4dp，
-                // 比 content 的 12px 更紧（`PlaylistScreen.gd:44-47`）。
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(LIST_GAP_DP.dp),
-                ) {
-                    songs.forEach { song ->
+                item(key = "actions") {
+                    if (editing) {
+                        Text(
+                            "管理时包含已屏蔽歌曲。移出只更改歌单，不影响音频文件和当前播放队列。",
+                            color = c.textDim,
+                            fontSize = Typo.SUB.sp,
+                            modifier = Modifier.padding(vertical = ROW_GAP_DP.dp),
+                        )
+                    } else {
+                        ActionButton(
+                            text = "▶  播放全部",
+                            primary = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = BUTTON_HEIGHT_DP.dp),
+                            onClick = { playAndOpen(songs.first(), songs) },
+                        )
+                    }
+                }
+                items(keyedSongs, key = { it.first }) { (_, song) ->
+                    Column(Modifier.fillMaxWidth()) {
                         SongRow(
                             track = song,
-                            playing = current?.id == song.id && song.id != 0L,
-                            onClick = { playAndOpen(song, songs) },
-                            onLongClick = { shell.showSongActions(song) },
-                            // 用户 m05292 项⑥：每行右侧的「+」→ 播放列表选择器 → 加进去并按当前播放模式起播。
-                            onAdd = { shell.addToQueue(song) },
+                            playing = !editing && current?.playbackKey == song.playbackKey && song.hasRemoteIdentity,
+                            onClick = { if (editing) pendingRemoval = song else playAndOpen(song, songs) },
+                            onLongClick = if (editing) null else ({ shell.showSongActions(song) }),
+                            onAdd = if (editing) null else ({ shell.addToQueue(song) }),
                         )
+                        if (editing) {
+                            TextButton(
+                                onClick = { pendingRemoval = song },
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = "移出歌单：${song.name}" },
+                            ) {
+                                Text("移出歌单", color = c.accentHi, fontSize = Typo.SUB.sp)
+                            }
+                        }
                     }
                 }
             }
@@ -212,6 +238,45 @@ fun PlaylistOverlay(playlistId: String) {
 
         // ---- 贴底入口条：播放队列（原版 `UIFactory.gd:438-480 _build_detail_bar()`）----
         // 歌单详情页是原版那条「大片空白」的发现现场（用户 m06483/m06486 的截图就停在这一页）。
-        DetailQueueBar(onClick = { shell.openQueue() })
+        DetailQueueBar(onClick = {
+            managing = false
+            shell.openQueue()
+        })
+    }
+
+    pendingRemoval?.let { song ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            shape = pullShape(Dims.RADIUS),
+            containerColor = c.bg,
+            titleContentColor = c.text,
+            textContentColor = c.textDim,
+            title = { Text("移出歌单？", color = c.text) },
+            text = {
+                Text(
+                    "将「${TextGuard.mask(song.name)}」从「$title」移出。\n只会更改歌单，不会删除音频文件，也不会影响当前播放队列。",
+                    color = c.textDim,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoval = null }) { Text("取消", color = c.text) }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val latest = app.playlists.find(playlistId)
+                        if (latest?.kind == PlaylistKind.USER &&
+                            (!app.playlists.needsPassword(playlistId) || app.playlists.isUnlocked(playlistId))
+                        ) {
+                            app.playlists.removeSong(playlistId, song)
+                            shell.showToast("已从歌单移出", accent = true)
+                            if (latest.songs.size <= 1) managing = false
+                        }
+                        pendingRemoval = null
+                    },
+                    modifier = Modifier.semantics { contentDescription = "确认移出歌单" },
+                ) { Text("移出歌单", color = c.accentHi) }
+            },
+        )
     }
 }

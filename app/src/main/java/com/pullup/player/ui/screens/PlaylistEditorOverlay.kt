@@ -1,18 +1,21 @@
 package com.pullup.player.ui.screens
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -129,6 +132,8 @@ fun PlaylistEditorOverlay(onCreated: (String) -> Unit = {}) {
     var isPrivate by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var pinOpen by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = pinOpen) { pinOpen = false }
 
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -296,7 +301,7 @@ private fun NameField(value: String, onValueChange: (String) -> Unit) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(CONTROL_HEIGHT_DP.dp)
+                .heightIn(min = CONTROL_HEIGHT_DP.dp)
                 .clip(pullShape(Dims.RADIUS_SMALL))
                 .background(if (focused) c.surfaceHi else c.surface)
                 .border(
@@ -370,34 +375,36 @@ private fun PinSetupPage(onCancel: () -> Unit, onConfirm: (String) -> Unit) {
             fontSize = Typo.META.sp,
         )
 
-        // TopPad / DotWrap / ErrorLabel / Keypad / ConfirmButton / BottomPad（原版 content 的六个孩子）。
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(CONTENT_GAP_DP.dp),
-        ) {
-            Spacer(Modifier.weight(1f))
-            PasscodeDots(code = code)
-            // 原版这一页的 `_error` 设了 `horizontal_alignment = CENTER`（PasscodeScreen.gd:57）。
-            ErrorLabel(error, centered = true)
-            PasscodeKeypad(code = code, onCodeChange = {
-                code = it
-                // 原版 `press_digit` 每按一次都清空错误（`:230`）。
-                if (error.isNotEmpty()) error = ""
-            })
-            PressButton(
-                text = "确认",
-                primary = true,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = {
-                    if (code.length < PASSCODE_MIN_LEN) {
-                        error = "至少 $PASSCODE_MIN_LEN 位数字"
-                    } else {
-                        error = ""
-                        onConfirm(code)
-                    }
-                },
-            )
-            Spacer(Modifier.weight(1f))
+        // 有空间时居中；小屏或大字体时让完整键盘和确认按钮可滚动到达。
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight),
+                verticalArrangement = Arrangement.spacedBy(CONTENT_GAP_DP.dp, Alignment.CenterVertically),
+            ) {
+                Spacer(Modifier.height(16.dp))
+                PasscodeDots(code = code)
+                // 原版这一页的 `_error` 设了 `horizontal_alignment = CENTER`（PasscodeScreen.gd:57）。
+                ErrorLabel(error, centered = true)
+                PasscodeKeypad(code = code, onCodeChange = {
+                    code = it
+                    // 原版 `press_digit` 每按一次都清空错误（`:230`）。
+                    if (error.isNotEmpty()) error = ""
+                })
+                PressButton(
+                    text = "确认",
+                    primary = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (code.length < PASSCODE_MIN_LEN) {
+                            error = "至少 $PASSCODE_MIN_LEN 位数字"
+                        } else {
+                            error = ""
+                            onConfirm(code)
+                        }
+                    },
+                )
+                Spacer(Modifier.height(16.dp))
+            }
         }
     }
 }

@@ -1,47 +1,143 @@
 package com.pullup.player.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.core.view.WindowCompat
 import com.pullup.player.data.Preferences
 
 /**
  * 把 [Preferences] 里的外观设置接到 Compose 主题上。
  *
  * 等价于 Godot 版的「就地换色」：设置一变就整体重算令牌并重组，**不重建 Activity**。
- * 令牌表按 (模式, 质感) 纯函数算出，因此这里只是一个订阅桥。
+ * 主题令牌按模式、动态取色与品牌调色板即时计算。
  */
 @Composable
 fun PullUpTheme(prefs: Preferences, content: @Composable () -> Unit) {
+    val systemDark = isSystemInDarkTheme()
+    fun resolveThemeMode() = when (prefs.themeMode()) {
+        Preferences.THEME_DARK -> MODE_DARK
+        Preferences.THEME_LIGHT -> MODE_LIGHT
+        else -> if (systemDark) MODE_DARK else MODE_LIGHT
+    }
     val state = remember {
         PullThemeState(
-            mode = if (prefs.darkMode()) MODE_DARK else MODE_LIGHT,
-            panelStyle = prefs.panelStyle(),
+            mode = resolveThemeMode(),
             motionScale = prefs.motionScale(),
+            paletteIndex = prefs.colorPalette(),
+            reduceMotion = prefs.reduceMotion(),
         )
     }
+    var dynamicColorEnabled by remember { mutableStateOf(prefs.dynamicColor()) }
 
-    LaunchedEffect(prefs) {
-        prefs.changed.collect {
-            state.applyMode(if (prefs.darkMode()) MODE_DARK else MODE_LIGHT)
-            state.applyPanelStyle(prefs.panelStyle())
+    LaunchedEffect(prefs, systemDark) {
+        fun refreshThemePreferences() {
+            state.applyMode(resolveThemeMode())
+            state.applyPalette(prefs.colorPalette())
             state.applyMotionScale(prefs.motionScale())
+            state.applyReduceMotion(prefs.reduceMotion())
+            dynamicColorEnabled = prefs.dynamicColor()
+        }
+        refreshThemePreferences()
+        prefs.changed.collect {
+            refreshThemePreferences()
         }
     }
 
-    // 读一次 colors 就订阅了 mode/panelStyle，两者一变本函数重组并重新下发。
+    val context = LocalContext.current
+    // Android 12+ supplies the wallpaper palette. Older devices keep the stable brand fallback.
+    val dynamicScheme = remember(context, state.isDark, dynamicColorEnabled) {
+        if (dynamicColorEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (state.isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        } else {
+            null
+        }
+    }
+    val dynamicPalette = dynamicScheme?.toPullDynamicPalette()
+    SideEffect { state.applyDynamicPalette(dynamicPalette) }
+
+    // 读一次 colors 就订阅了 mode/palette 变化，两者一变本函数重组并重新下发。
     val colors = state.colors
+    SideEffect {
+        context.findActivity()?.window?.let { window ->
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !state.isDark
+            controller.isAppearanceLightNavigationBars = !state.isDark
+        }
+    }
+    // Use the complete wallpaper palette as the base when dynamic color is active. Copying only
+    // primary/surface tokens over a stock scheme left native Material 3 containers (notably the
+    // navigation indicator) on unrelated stock purple/teal colors.
+    val materialBase = dynamicScheme ?: if (state.isDark) darkColorScheme() else lightColorScheme()
+    val materialColors = materialBase.copy(
+        primary = colors.accent,
+        onPrimary = colors.onAccent,
+        primaryContainer = colors.accentDim,
+        onPrimaryContainer = colors.onAccentContainer,
+        secondary = colors.accent2,
+        secondaryContainer = dynamicScheme?.secondaryContainer ?: colors.accentDim,
+        onSecondaryContainer = dynamicScheme?.onSecondaryContainer ?: colors.onAccentContainer,
+        background = colors.bg,
+        onBackground = colors.text,
+        surface = colors.surface.compositeOver(colors.bg),
+        onSurface = colors.text,
+        surfaceVariant = colors.surfaceHi.compositeOver(colors.bg),
+        onSurfaceVariant = colors.textDim,
+        outline = colors.textDim,
+    )
+    val materialTypography = Typography().let { base ->
+        base.copy(
+            displayLarge = base.displayLarge.copy(fontFamily = DreamHanSans, fontWeight = FontWeight.SemiBold),
+            headlineLarge = base.headlineLarge.copy(fontFamily = DreamHanSans, fontWeight = FontWeight.SemiBold),
+            titleLarge = base.titleLarge.copy(fontFamily = DreamHanSans, fontWeight = FontWeight.SemiBold),
+            titleMedium = base.titleMedium.copy(fontFamily = DreamHanSans, fontWeight = FontWeight.Medium),
+            bodyLarge = base.bodyLarge.copy(fontFamily = DreamHanSans, fontSize = Typo.BODY.sp),
+            bodyMedium = base.bodyMedium.copy(fontFamily = DreamHanSans, fontSize = Typo.SUB.sp),
+            bodySmall = base.bodySmall.copy(fontFamily = DreamHanSans, fontSize = Typo.META.sp),
+            labelLarge = base.labelLarge.copy(fontFamily = DreamHanSans, fontWeight = FontWeight.Medium),
+            labelMedium = base.labelMedium.copy(fontFamily = DreamHanSans),
+            labelSmall = base.labelSmall.copy(fontFamily = DreamHanSans),
+        )
+    }
+    val materialShapes = Shapes(
+        extraSmall = pullShape(4),
+        small = pullShape(8),
+        medium = pullShape(12),
+        large = pullShape(Dims.RADIUS),
+        extraLarge = pullShape(28),
+    )
     CompositionLocalProvider(
         LocalPullTheme provides state,
         LocalPullColors provides colors,
     ) {
         MaterialTheme(
+            colorScheme = materialColors,
+            typography = materialTypography,
+            shapes = materialShapes,
             content = {
                 // 全局默认字体：梦源黑体 CN W19。
                 // 原版是 `theme.default_font = font`（`AppTheme.gd:114`，字体文件
@@ -65,14 +161,40 @@ fun PullUpTheme(prefs: Preferences, content: @Composable () -> Unit) {
     }
 }
 
+private fun ColorScheme.toPullDynamicPalette() = DynamicPullPalette(
+    background = background,
+    surface = surface,
+    surfaceVariant = surfaceVariant,
+    onBackground = onBackground,
+    onSurfaceVariant = onSurfaceVariant,
+    primary = primary,
+    onPrimary = onPrimary,
+    secondary = secondary,
+    tertiary = tertiary,
+    onSurface = onSurface,
+    outline = outline,
+    outlineVariant = outlineVariant,
+    primaryContainer = primaryContainer,
+    onPrimaryContainer = onPrimaryContainer,
+)
+
+private fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** 未接设置时的兜底主题（预览 / 测试用）。 */
 @Composable
 fun PullUpThemePreview(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
+    val state = remember(dark) { PullThemeState(mode = if (dark) MODE_DARK else MODE_LIGHT) }
     CompositionLocalProvider(
+        LocalPullTheme provides state,
         LocalPullColors provides previewColors(dark),
     ) {
         MaterialTheme(
+            colorScheme = if (dark) darkColorScheme() else lightColorScheme(),
             content = {
                 ProvideTextStyle(
                     value = LocalTextStyle.current.copy(fontFamily = DreamHanSans),
@@ -83,22 +205,26 @@ fun PullUpThemePreview(content: @Composable () -> Unit) {
     }
 }
 
-private fun previewColors(dark: Boolean) = PullColors(
-    bg = if (dark) androidx.compose.ui.graphics.Color(0xFF0D0F13) else androidx.compose.ui.graphics.Color(0xFFECEFF2),
-    surface = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.065f),
-    surfaceHi = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.12f),
-    card = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.045f),
-    line = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.10f),
-    text = if (dark) androidx.compose.ui.graphics.Color(0xFFF2F4F6) else androidx.compose.ui.graphics.Color(0xFF141619),
-    textDim = if (dark) androidx.compose.ui.graphics.Color(0xFF9AA3AF) else androidx.compose.ui.graphics.Color(0xFF5B616D),
-    accent = androidx.compose.ui.graphics.Color(0xFFBCEB69),
-    accentHi = androidx.compose.ui.graphics.Color(0xFFD4F68A),
-    accentDim = androidx.compose.ui.graphics.Color(0x2EBCEB69),
-    accent2 = androidx.compose.ui.graphics.Color(0xFFE0E3E7),
-    violet = androidx.compose.ui.graphics.Color(0xFFB0ABA0),
-    onAccent = androidx.compose.ui.graphics.Color(0xFF081323),
-    icon = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.92f),
-    track = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f),
-    scrim = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.42f),
-    shade = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.28f),
-)
+private fun previewColors(dark: Boolean): PullColors {
+    val scheme = if (dark) darkColorScheme() else lightColorScheme()
+    return PullColors(
+        bg = scheme.background,
+        surface = scheme.surface,
+        surfaceHi = scheme.surfaceVariant,
+        card = scheme.surface,
+        line = scheme.outlineVariant,
+        text = scheme.onSurface,
+        textDim = scheme.onSurfaceVariant,
+        accent = scheme.primary,
+        accentHi = scheme.primary,
+        accentDim = scheme.primaryContainer,
+        accent2 = scheme.secondary,
+        violet = scheme.tertiary,
+        onAccent = scheme.onPrimary,
+        icon = scheme.onSurface,
+        track = scheme.outlineVariant,
+        scrim = scheme.scrim,
+        shade = scheme.outline.copy(alpha = 0.12f),
+        onAccentContainer = scheme.onPrimaryContainer,
+    )
+}

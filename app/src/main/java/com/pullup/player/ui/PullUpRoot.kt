@@ -2,24 +2,30 @@ package com.pullup.player.ui
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -28,11 +34,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -64,13 +77,14 @@ import com.pullup.player.ui.theme.PullTheme
 import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.pullShape
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
 /**
  * 界面根与导航外壳，等价于 Godot 版 `scripts/ui/MainUI.gd`。
  *
  * 结构自上而下：
  * - `AmbientBackground` 常驻底层（播放页透明、要靠它透出环境光）；
- * - 4 个 Tab 页互斥显示（搜索不是 Tab，是从首页推入的整页）；
+ * - 4 个主页面互斥显示（首页 / 搜索 / 音乐库 / 设置）；
  * - 常驻迷你播放条 + 底部导航（播放页打开时两者隐藏）；
  * - 一摞整页浮层，后压前，返回键按叠放倒序逐层收。
  */
@@ -79,11 +93,15 @@ fun PullUpRoot(app: AppContainer) {
     // 用 MutableState 对象而不是 `var page by`：外层是函数不是类，匿名 Shell 里写不了
     // `this@PullUpRoot.page`（函数名不是合法的 this 标签），而捕获这个 state 就没问题。
     val pageState = remember { mutableStateOf(Shell.PAGE_HOME) }
+    var playerOverlaySerial by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val page = pageState.value
     val stack = remember { mutableStateListOf<Overlay>() }
+    val closingOverlays = remember { mutableStateListOf<Overlay>() }
     var exitArmed by remember { mutableStateOf(false) }
     var exitHint by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    var contentOrigin by remember { mutableStateOf(Offset.Zero) }
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     // 底部短提示（原版 `AddToQueue.gd:169-204 _show_toast()`）。
     // 每次弹都把 [toastSeq] 加一：同一条文案连点两次也能重新计时，
@@ -91,6 +109,23 @@ fun PullUpRoot(app: AppContainer) {
     var toastText by remember { mutableStateOf("") }
     var toastAccent by remember { mutableStateOf(false) }
     var toastSeq by remember { mutableStateOf(0) }
+
+    fun dismissOverlay(overlay: Overlay) {
+        if (overlay !in stack) return
+        if (overlay is Overlay.Lyrics) {
+            // Lyrics owns an interruptible shared-cover transition and calls this only after it
+            // has completed. External page changes still remove it immediately to avoid stacking
+            // a second transition timeline around that specialized animation.
+            stack.remove(overlay)
+            closingOverlays.remove(overlay)
+        } else if (overlay !in closingOverlays) {
+            closingOverlays.add(overlay)
+        }
+    }
+
+    fun clearOverlays() {
+        stack.toList().forEach(::dismissOverlay)
+    }
 
     // 启动初始化动画（原版 `scripts/ui/BootSplash.gd` + `main.gd:54` 的 `_should_show_boot()`）。
     // `shouldShow` 有副作用（置「本进程已播过」），所以必须包在 `remember` 里只求值一次，
@@ -104,12 +139,12 @@ fun PullUpRoot(app: AppContainer) {
     val shellImpl = remember(app) {
         object : Shell {
             override fun switchPage(target: Int, animate: Boolean) {
-                stack.clear()
+                clearOverlays()
                 pageState.value = target
             }
 
             override fun goSearch() {
-                stack.clear()
+                clearOverlays()
                 pageState.value = Shell.PAGE_SEARCH
             }
 
@@ -117,7 +152,20 @@ fun PullUpRoot(app: AppContainer) {
                 pageState.value = Shell.PAGE_HOME
             }
 
-            override fun openPlayer() = push(Overlay.Player)
+            override fun openPlayer() {
+                playerOverlaySerial++
+                push(Overlay.Player(playerOverlaySerial, openSettingsInitially = false, openQualityInitially = false))
+            }
+            override fun openPlaybackSettings(openQuality: Boolean) {
+                playerOverlaySerial++
+                push(
+                    Overlay.Player(
+                        playerOverlaySerial,
+                        openSettingsInitially = !openQuality,
+                        openQualityInitially = openQuality,
+                    ),
+                )
+            }
             override fun closePlayer() = popTo { it is Overlay.Player }
 
             override fun openArtist(song: Track) = push(Overlay.Artist(song))
@@ -129,7 +177,7 @@ fun PullUpRoot(app: AppContainer) {
             override fun openAppearance() = push(Overlay.Appearance)
             override fun openTaste() = push(Overlay.Taste)
             override fun openLyrics(coverRect: androidx.compose.ui.geometry.Rect?) =
-                push(Overlay.Lyrics(coverRect))
+                push(Overlay.Lyrics(coverRect?.translate(-contentOrigin)))
 
             override fun openPlaylist(id: String) {
                 // 私密且本次会话未解锁 → 先要密码（原版 `_on_playlist_activated`）。
@@ -141,18 +189,19 @@ fun PullUpRoot(app: AppContainer) {
                 }
             }
 
-            override fun openEditor() = push(Overlay.Editor)
+            override fun openEditor() = push(Overlay.Editor())
+            override fun openEditorForSong(song: Track) = push(Overlay.Editor(song))
             override fun openQueue() = push(Overlay.Queue)
             override fun showSongActions(song: Track) = push(Overlay.Actions(song))
             override fun addToQueue(song: Track) {
                 // 原版 `AddToQueue.gd:133-143 add()`：先拒没有接口 id 的本地曲目，
                 // 再交给 `PlayerManager.add_to_queue()`，按返回值决定提示文案与颜色。
-                val added = if (song.id <= 0L) {
+                val added = if (!song.hasRemoteIdentity) {
                     false
                 } else {
                     app.playback.addToQueue(song)
                 }
-                val local = song.id <= 0L
+                val local = !song.hasRemoteIdentity
                 showToast(
                     text = when {
                         local -> "本地歌曲加不进去"
@@ -176,7 +225,8 @@ fun PullUpRoot(app: AppContainer) {
 
             override fun handleBack(): Boolean {
                 if (stack.isNotEmpty()) {
-                    stack.removeAt(stack.lastIndex)
+                    val top = stack.last()
+                    if (top !in closingOverlays) dismissOverlay(top)
                     return true
                 }
                 // 必须现读 pageState.value，不能读外层那个 `val page`：
@@ -198,13 +248,15 @@ fun PullUpRoot(app: AppContainer) {
 
             private fun push(o: Overlay) {
                 // 同类浮层只留最上面一张，避免连点堆出一摞。
-                stack.removeAll { it::class == o::class }
+                val replaced = stack.filter { it::class == o::class }
+                stack.removeAll(replaced.toSet())
+                closingOverlays.removeAll(replaced.toSet())
                 stack.add(o)
             }
 
             private fun popTo(predicate: (Overlay) -> Boolean) {
                 val i = stack.indexOfLast(predicate)
-                if (i >= 0) stack.removeAt(i)
+                if (i >= 0) dismissOverlay(stack[i])
             }
         }
     }
@@ -233,157 +285,186 @@ fun PullUpRoot(app: AppContainer) {
         Box(Modifier.fillMaxSize()) {
             AmbientBackground(app)
 
-            // ---- Tab 页 / 搜索页：互斥显示 ----
-            Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f)) {
-                    if (page == Shell.PAGE_SEARCH) {
-                        ScreenSlide(visible = true, fromRight = true) { SearchScreen() }
-                    } else if (page == Shell.PAGE_LIBRARY) {
-                        ScreenSlide(visible = true, fromRight = true) { LibraryScreen() }
-                    } else if (page == Shell.PAGE_SETTINGS) {
-                        ScreenSlide(visible = true, fromRight = true) { ProfileScreen() }
-                    } else {
-                        ScreenSlide(visible = true, fromRight = true) { HomeScreen() }
-                    }
-                }
+            SafeContentHost(onOriginChanged = { contentOrigin = it }) {
 
-                val playerOpen = stack.any { it is Overlay.Player }
-                if (!playerOpen) {
-                    val track by app.playback.current.collectAsStateWithLifecycle()
-                    val playing by app.playback.playing.collectAsStateWithLifecycle()
-                    val position by app.playback.position.collectAsStateWithLifecycle()
-                    val duration by app.playback.duration.collectAsStateWithLifecycle()
-                    val loading by app.playback.loading.collectAsStateWithLifecycle()
-                    val error by app.playback.error.collectAsStateWithLifecycle()
-
-                    val subtitle = when {
-                        error != null -> error.orEmpty()
-                        loading -> "加载中…"
-                        track != null -> track!!.artist
-                        else -> "选一首歌开始播放"
-                    }
-                    Column(Modifier.fillMaxWidth().padding(horizontal = Dims.PAD_SCREEN.dp, vertical = 6.dp)) {
-                        com.pullup.player.ui.components.PlayerBar(
-                            title = track?.name ?: "未在播放",
-                            subtitle = subtitle,
-                            cover = track?.cover.orEmpty(),
-                            playing = playing,
-                            progress = if (duration > 0) position.toFloat() / duration.toFloat() else 0f,
-                            onClick = { shellImpl.openPlayer() },
-                            onPrev = { app.playback.playPrevious() },
-                            onToggle = { app.playback.togglePlayPause() },
-                            onNext = { app.playback.playNext() },
-                        )
-                    }
-                    PullNavBar(current = page) { shellImpl.switchPage(it) }
-                    // enableEdgeToEdge 之下，导航栏区域会盖住底栏；补一段同色底垫，
-                    // 否则手势条直接压在「设置」文字上。
-                    Spacer(
-                        Modifier
-                            .fillMaxWidth()
-                            .windowInsetsBottomHeight(WindowInsets.navigationBars)
-                            .background(PullTheme.colors.surface),
-                    )
-                }
-            }
-
-            // ---- 整页浮层（后压前）----
-            stack.forEach { overlay ->
-                when (overlay) {
-                    is Overlay.Lyrics -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        LyricsScreen(
-                            coverRect = overlay.coverRect,
-                            onClose = { stack.remove(overlay) },
-                        )
-                    }
-                    is Overlay.Taste -> FullOverlay(onClose = { stack.remove(overlay) }) { TasteScreen() }
-                    is Overlay.Appearance -> FullOverlay(onClose = { stack.remove(overlay) }) { AppearanceScreen() }
-                    is Overlay.Album -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        AlbumScreen(album = overlay.album)
-                    }
-                    is Overlay.Actions -> {
-                        // 操作面板是底部弹层：点遮罩关掉，不参与整页淡入。
-                        SongActionSheet(
-                            song = overlay.song,
-                            onDismiss = { stack.remove(overlay) },
-                        )
-                    }
-                    is Overlay.Artist -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        ArtistScreen(song = overlay.song)
-                    }
-                    is Overlay.Player -> {
-                        // 播放页打开时透明盖住壳层，靠 AmbientBackground 透出环境光。
-                        FullOverlay(onClose = { shellImpl.closePlayer() }) {
-                            PlayerPage(onClose = { shellImpl.closePlayer() })
+                // ---- Tab 页 / 搜索页：按目的地与方向做可逆转场 ----
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f)) {
+                        val pageAnimationDuration = PullTheme.state.animMillis(220)
+                        AnimatedContent(
+                            targetState = page,
+                            transitionSpec = {
+                                val forward = targetState >= initialState
+                                val duration = pageAnimationDuration
+                                val easing = FastOutSlowInEasing
+                                val enterOffset: (Int) -> Int = { width -> if (forward) width / 5 else -width / 5 }
+                                val exitOffset: (Int) -> Int = { width -> if (forward) -width / 10 else width / 10 }
+                                (
+                                    slideInHorizontally(tween(duration, easing = easing), initialOffsetX = enterOffset) +
+                                        fadeIn(tween(duration, easing = easing))
+                                    ) togetherWith (
+                                    slideOutHorizontally(tween(duration, easing = easing), targetOffsetX = exitOffset) +
+                                        fadeOut(tween(duration, easing = easing))
+                                    )
+                            },
+                            label = "primaryDestination",
+                            modifier = Modifier.fillMaxSize(),
+                        ) { targetPage ->
+                            when (targetPage) {
+                                Shell.PAGE_SEARCH -> SearchScreen()
+                                Shell.PAGE_LIBRARY -> LibraryScreen()
+                                Shell.PAGE_SETTINGS -> ProfileScreen()
+                                else -> HomeScreen()
+                            }
                         }
                     }
-                    is Overlay.Playlist -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        PlaylistOverlay(playlistId = overlay.id)
+
+                    val playerOpen = stack.any { it is Overlay.Player }
+                    if (!playerOpen && !keyboardVisible) {
+                        val track by app.playback.current.collectAsStateWithLifecycle()
+                        val playWhenReady by app.playback.playWhenReady.collectAsStateWithLifecycle()
+                        val position by app.playback.position.collectAsStateWithLifecycle()
+                        val duration by app.playback.duration.collectAsStateWithLifecycle()
+                        val loading by app.playback.loading.collectAsStateWithLifecycle()
+                        val error by app.playback.error.collectAsStateWithLifecycle()
+
+                        val subtitle = when {
+                            error != null -> error.orEmpty()
+                            loading -> "加载中…"
+                            track != null -> track!!.artist
+                            else -> "选一首歌开始播放"
+                        }
+                        Column(Modifier.fillMaxWidth().padding(horizontal = Dims.PAD_SCREEN.dp, vertical = 6.dp)) {
+                            com.pullup.player.ui.components.PlayerBar(
+                                title = track?.name ?: "未在播放",
+                                subtitle = subtitle,
+                                cover = track?.cover.orEmpty(),
+                                playing = playWhenReady && error == null,
+                                progress = if (duration > 0) position.toFloat() / duration.toFloat() else 0f,
+                                onClick = { shellImpl.openPlayer() },
+                                onPrev = { app.playback.playPrevious() },
+                                onToggle = { app.playback.togglePlayPause() },
+                                onNext = { app.playback.playNext() },
+                            )
+                        }
+                        PullNavBar(current = page) { shellImpl.switchPage(it) }
                     }
-                    is Overlay.Editor -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        PlaylistEditorOverlay()
-                    }
-                    is Overlay.Queue -> FullOverlay(onClose = { stack.remove(overlay) }) {
-                        QueueScreen(onClose = { stack.remove(overlay) })
-                    }
-                    is Overlay.Password -> PasswordOverlay(
-                        playlistId = overlay.id,
-                        onUnlocked = {
-                            stack.remove(overlay)
-                            stack.add(Overlay.Playlist(overlay.id))
-                        },
-                        onEaten = {
-                            stack.remove(overlay)
-                            stack.add(Overlay.Eaten)
-                        },
-                        onClose = { stack.remove(overlay) },
-                    )
-                    is Overlay.Eaten -> EatenScreen(onClose = { stack.remove(overlay) })
                 }
-            }
 
-            // ---- 退出提示胶囊 ----
-            androidx.compose.animation.AnimatedVisibility(
-                visible = exitHint,
-                enter = fadeIn(tween(160)),
-                exit = fadeOut(tween(200)),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 160.dp),
-            ) {
-                Text(
-                    text = "再按一次返回键退出",
-                    color = PullTheme.colors.text,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(pullShape(Dims.RADIUS_PILL))
-                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.72f))
-                        .padding(horizontal = 22.dp, vertical = 12.dp),
-                )
-            }
+                // ---- 整页浮层（后压前；关闭动画结束后才真正移出导航栈）----
+                stack.forEach { overlay ->
+                    key(overlay) {
+                    val isVisible = overlay !in closingOverlays
+                    val closeWhenFinished: () -> Unit = {
+                        stack.remove(overlay)
+                        closingOverlays.remove(overlay)
+                        Unit
+                    }
+                    when (overlay) {
+                        // LyricsScreen owns the single interruptible cover/backdrop transition.
+                        // Wrapping it in FullOverlay would add a competing fade/slide timeline.
+                        is Overlay.Lyrics -> LyricsScreen(
+                            coverRect = overlay.coverRect,
+                            onClose = closeWhenFinished,
+                        )
+                        is Overlay.Taste -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) { TasteScreen() }
+                        is Overlay.Appearance -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) { AppearanceScreen() }
+                        is Overlay.Album -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) { AlbumScreen(album = overlay.album) }
+                        is Overlay.Actions -> {
+                            // 操作面板是底部弹层：点遮罩关掉，不参与整页淡入。
+                            FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                                SongActionSheet(song = overlay.song, onDismiss = { dismissOverlay(overlay) })
+                            }
+                        }
+                        is Overlay.Artist -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) { ArtistScreen(song = overlay.song) }
+                        is Overlay.Player -> {
+                            // 播放页打开时透明盖住壳层，靠 AmbientBackground 透出环境光。
+                            FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                                androidx.compose.runtime.key(overlay.serial) {
+                                    PlayerPage(
+                                        onClose = { shellImpl.closePlayer() },
+                                        openSettingsInitially = overlay.openSettingsInitially,
+                                        openQualityInitially = overlay.openQualityInitially,
+                                    )
+                                }
+                            }
+                        }
+                        is Overlay.Playlist -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) { PlaylistOverlay(playlistId = overlay.id) }
+                        is Overlay.Editor -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                            PlaylistEditorOverlay(onCreated = { id ->
+                                overlay.song?.let { song ->
+                                    val added = app.playlists.addSong(id, song)
+                                    shellImpl.showToast(
+                                        if (added) "已创建歌单并添加歌曲" else app.playlists.lastError,
+                                        accent = added,
+                                    )
+                                }
+                            })
+                        }
+                        is Overlay.Queue -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                            QueueScreen(onClose = { dismissOverlay(overlay) })
+                        }
+                        is Overlay.Password -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                            PasswordOverlay(
+                                playlistId = overlay.id,
+                                onUnlocked = {
+                                    dismissOverlay(overlay)
+                                    stack.add(Overlay.Playlist(overlay.id))
+                                },
+                                onClose = { dismissOverlay(overlay) },
+                            )
+                        }
+                        is Overlay.Eaten -> FullOverlay(visible = isVisible, onDismissed = closeWhenFinished) {
+                            EatenScreen(onClose = { dismissOverlay(overlay) })
+                        }
+                    }
+                    }
+                }
 
-            // ---- 加入播放列表的短提示（原版 `AddToQueue.gd:169-204 _show_toast()`）----
-            // 贴底居中：`TOAST_BOTTOM := 420.0` px = 168dp（抬到底部导航与迷你播放条之上），
-            // 高 `TOAST_HEIGHT := 104.0` px = 41.6dp，圆角用 RADIUS_SMALL（原版
-            // `AppTheme.panel_box(SURFACE, RADIUS_SMALL, 26)`，**不是胶囊** —— 胶囊只留给播放键）。
-            androidx.compose.animation.AnimatedVisibility(
-                visible = toastText.isNotEmpty(),
-                enter = fadeIn(tween(200)),
-                exit = fadeOut(tween(200)),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 168.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = 41.6.dp)
-                        .clip(pullShape(Dims.RADIUS_SMALL))
-                        .background(PullTheme.colors.surface)
-                        .padding(horizontal = 10.4.dp),
-                    contentAlignment = Alignment.Center,
+                // ---- 退出提示胶囊 ----
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = exitHint,
+                    enter = fadeIn(tween(PullTheme.state.animMillis(160))),
+                    exit = fadeOut(tween(PullTheme.state.animMillis(200))),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 160.dp),
                 ) {
                     Text(
-                        text = toastText,
-                        color = if (toastAccent) PullTheme.colors.accent else PullTheme.colors.textDim,
-                        fontSize = Typo.SUB.sp,
+                        text = "再按一次返回键退出",
+                        color = PullTheme.colors.text,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .clip(pullShape(Dims.RADIUS_PILL))
+                            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.72f))
+                            .padding(horizontal = 22.dp, vertical = 12.dp),
                     )
                 }
+
+                // ---- 加入播放列表的短提示（原版 `AddToQueue.gd:169-204 _show_toast()`）----
+                // 贴底居中：`TOAST_BOTTOM := 420.0` px = 168dp（抬到底部导航与迷你播放条之上），
+                // 高 `TOAST_HEIGHT := 104.0` px = 41.6dp，圆角用 RADIUS_SMALL（原版
+                // `AppTheme.panel_box(SURFACE, RADIUS_SMALL, 26)`，**不是胶囊** —— 胶囊只留给播放键）。
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = toastText.isNotEmpty(),
+                    enter = fadeIn(tween(PullTheme.state.animMillis(200))),
+                    exit = fadeOut(tween(PullTheme.state.animMillis(200))),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 168.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 41.6.dp)
+                            .clip(pullShape(Dims.RADIUS_SMALL))
+                            .background(PullTheme.colors.surface)
+                            .padding(horizontal = 10.4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = toastText,
+                            color = if (toastAccent) PullTheme.colors.accentHi else PullTheme.colors.textDim,
+                            fontSize = Typo.SUB.sp,
+                        )
+                    }
+                }
+
             }
 
             // ---- 启动动画层（压在最上面，播完自毁）----
@@ -394,33 +475,51 @@ fun PullUpRoot(app: AppContainer) {
     }
 }
 
-/** Tab 页入场的整幅侧滑。原版：旧页起手帧直接消失（不做淡出），新页从侧面滑入。 */
+/** 背景继续铺满窗口，交互内容避开系统栏、刘海和软键盘，并消费已使用的 inset。 */
 @Composable
-private fun ScreenSlide(visible: Boolean, fromRight: Boolean, content: @Composable () -> Unit) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = slideInHorizontally(
-            animationSpec = tween(Motion.ANIM_VIEW_IN.toInt() * 1000, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-            initialOffsetX = { if (fromRight) it else -it },
-        ),
-    ) { content() }
+internal fun SafeContentHost(
+    modifier: Modifier = Modifier,
+    insets: WindowInsets = WindowInsets.safeDrawing,
+    onOriginChanged: (Offset) -> Unit = {},
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .windowInsetsPadding(insets)
+            .onGloballyPositioned { onOriginChanged(it.positionInWindow()) }
+            .clipToBounds(),
+        content = content,
+    )
 }
 
 /**
  * 整页浮层：淡入 + 轻微上滑。
  *
- * [onClose] 只用来在**返回键**时收掉这一层 —— `PullUpRoot` 已经把 `BackHandler` 统一挂在
- * 根上按叠放顺序收栈，所以这里不再收一次，否则一次返回会连收两层。页面自己的关闭按钮
- * 走 `LocalShell`（`closeAlbum()` 等），不走这个回调。
+ * 页面收到返回请求时先把 [visible] 改为 false；这里等出场动画结束后才调用 [onDismissed]，
+ * 由根导航移除这一层，避免 Compose 在动画开始前就把整个页面从组合树删掉。
  */
 @Composable
-private fun FullOverlay(onClose: () -> Unit, content: @Composable () -> Unit) {
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { shown = true }
+private fun FullOverlay(
+    visible: Boolean,
+    onDismissed: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val visibility = remember { MutableTransitionState(false) }
+    LaunchedEffect(visible) {
+        visibility.targetState = visible
+        if (!visible) {
+            snapshotFlow { visibility.isIdle && !visibility.currentState && !visibility.targetState }
+                .first { it }
+            onDismissed()
+        }
+    }
     androidx.compose.animation.AnimatedVisibility(
-        visible = shown,
-        enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 22 },
-        exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { it / 26 },
+        visibleState = visibility,
+        enter = fadeIn(tween(PullTheme.state.animMillis(260), easing = FastOutSlowInEasing)) +
+            slideInVertically(tween(PullTheme.state.animMillis(260), easing = FastOutSlowInEasing)) { it / 22 },
+        exit = fadeOut(tween(PullTheme.state.animMillis(180), easing = FastOutSlowInEasing)) +
+            slideOutVertically(tween(PullTheme.state.animMillis(180), easing = FastOutSlowInEasing)) { it / 26 },
         modifier = Modifier.fillMaxSize(),
     ) { content() }
 }
@@ -434,8 +533,8 @@ private sealed interface Overlay {
     data class Lyrics(val coverRect: androidx.compose.ui.geometry.Rect?) : Overlay
     data object Taste : Overlay
     data object Appearance : Overlay
-    data object Player : Overlay
-    data object Editor : Overlay
+    data class Player(val serial: Int, val openSettingsInitially: Boolean, val openQualityInitially: Boolean) : Overlay
+    data class Editor(val song: Track? = null) : Overlay
     /** 播放队列页（原版 `QueueScreen.gd`）。 */
     data object Queue : Overlay
     data object Eaten : Overlay

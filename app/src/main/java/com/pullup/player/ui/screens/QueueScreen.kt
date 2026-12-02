@@ -75,13 +75,9 @@ fun QueueScreen(onClose: () -> Unit) {
     val shell = LocalShell.current
     val c = PullTheme.colors
 
-    // 订阅队列与当前曲目：任何一个变了都要重新铺行（原版连的是 `playlist_changed` + `song_changed`）。
+    // 同一首歌可占多个队列位置，按播放器实际索引区分当前行。
     val queue by app.playback.queue.collectAsStateWithLifecycle()
-    val current by app.playback.current.collectAsStateWithLifecycle()
-    val currentId = current?.id
-
-    // 等价原版 `get_current_index()`：拿当前曲的 id 去队列里现查，而不是另存一份下标。
-    val currentIndex = if (currentId == null) -1 else queue.indexOfFirst { it.id == currentId }
+    val currentIndex by app.playback.currentQueueIndex.collectAsStateWithLifecycle()
     val count = queue.size
 
     Column(
@@ -155,7 +151,7 @@ fun QueueScreen(onClose: () -> Unit) {
                             Box(Modifier.weight(1f)) {
                                 SongRow(
                                     track = track,
-                                    playing = track.id == currentId,
+                                    playing = index == currentIndex,
                                     onClick = {
                                         // 先跳过去播再开播放页：原版就是这个顺序（`:158-164`）。
                                         app.playback.playAtIndex(index)

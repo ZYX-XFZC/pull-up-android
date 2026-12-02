@@ -1,8 +1,5 @@
 package com.pullup.player.ui.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,9 +19,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -64,7 +69,6 @@ import com.pullup.player.data.Track
 import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.theme.Dims
 import com.pullup.player.ui.theme.PullTheme
-import com.pullup.player.ui.theme.Typo
 import com.pullup.player.ui.theme.rememberPressScale
 import kotlin.math.abs
 import kotlin.math.sin
@@ -73,8 +77,8 @@ import kotlin.math.sin
  * 通用组件。全部由 GDScript 版 scripts/ui/UIFactory.gd 的工厂方法移植而来。
  *
  * 造型规则（原版注释里反复强调的两条）：
- * - 卡片 = 半透明填充 + 2px 发丝描边 + 大圆角；
- * - **胶囊只留给播放键**，按钮一律圆角矩形（用户明确嫌弃过「超绝大圆角」）。
+ * - 通用控件采用 Material 3 surfaces、按钮、滑块、开关和排版令牌；
+ * - 内容型歌曲行保留轻量布局，强调色由 Material 3 主题统一提供。
  */
 
 /** 空态盘里图标的占比（原版 `IconView.gd:24` 的 `ratio = 0.52`）。 */
@@ -123,13 +127,6 @@ private const val ROW_BARS_OVERHANG_X_DP = 2.4f
 /** 音条纵向外露：`UIFactory.gd:915` 的 y 起点 12px 相对封面顶沿 20px ⇒ 外露 8px÷2.5 = 3.2dp。 */
 private const val ROW_BARS_OVERHANG_Y_DP = 3.2f
 
-/** 节标题右侧小标圆角（原版 `AppTheme.gd:596` `chip_box` 的 radius 24 ⇒ 24÷2.5 = 9.6dp）。 */
-private const val SECTION_CHIP_RADIUS_DP = 9.6f
-
-/** 节标题右侧小标内边距（原版 `AppTheme.gd:599-602` `chip_box` 的 margin 18/8 ⇒ 7.2/3.2dp）。 */
-private const val SECTION_CHIP_PAD_H_DP = 7.2f
-private const val SECTION_CHIP_PAD_V_DP = 3.2f
-
 /**
  * 按钮里的图标占短边的比例：`TransportButton.gd:92` 的 `minf(size) * 0.72`
  * （图标集存在时走的正是这一支，手绘分支的 0.34 永不生效）。
@@ -137,27 +134,18 @@ private const val SECTION_CHIP_PAD_V_DP = 3.2f
 private const val BUTTON_ICON_RATIO = 0.72f
 
 /**
- * 节标题：左边标题 + 右边「描边小标」提示（等价 `Card.make_section_header`，`UIFactory.gd:577-611`）。
- *
- * 原版 `make_section_header` 的右侧只有两种形态：要么是 `link_text` 的蓝色可点链接（`%s ›`），
- * 要么是 `hint` 的**描边圆角小标**（`AppTheme.chip_box()`：透明底 + 2px 描边 LINE + 圆角 24px +
- * 内边距 18/8），**不是一段飘着的裸灰字**（`UIFactory.gd:600` 注释：「不再是一段飘着的裸灰字」）。
- * 本组件只实现 hint 小标这一支；链接形态由调用方用 [trailing] 自接（如 `清空` / `新建歌单`）。
- *
- * 字号照原版：标题 `FONT_BODY`（`Typo.BODY`），小标文字 `FONT_META`（`Typo.META`）。
+ * 标准化的小节标题；可选提示放在 Material 3 的次级容器色块中，右侧操作由 [trailing] 提供。
  */
 @Composable
 fun SectionHeader(title: String, hint: String = "", trailing: @Composable (() -> Unit)? = null) {
-    val c = PullTheme.colors
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            color = c.text,
-            fontSize = Typo.BODY.sp,
-            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.titleMedium,
             // 标题必须**撑满**：原版 `UIFactory.gd:779` 给标题设的是
             // `size_flags_horizontal = Control.SIZE_EXPAND_FILL`，于是右侧小标/链接被顶到
             // 最右端，整行是「左标题 · 右小标」的分栏。
@@ -167,15 +155,20 @@ fun SectionHeader(title: String, hint: String = "", trailing: @Composable (() ->
         )
         Spacer(Modifier.width(10.dp))
         if (hint.isNotEmpty()) {
-            Box(
+            Surface(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(SECTION_CHIP_RADIUS_DP.dp))
-                    .background(Color.Transparent)
-                    .border(1.dp, c.line, RoundedCornerShape(SECTION_CHIP_RADIUS_DP.dp))
-                    .padding(horizontal = SECTION_CHIP_PAD_H_DP.dp, vertical = SECTION_CHIP_PAD_V_DP.dp),
-                contentAlignment = Alignment.Center,
+                    .padding(vertical = 2.dp),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             ) {
-                Text(text = hint, color = c.textDim, fontSize = Typo.META.sp)
+                Text(
+                    text = hint,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         trailing?.invoke()
@@ -196,7 +189,7 @@ fun MessageCard(text: String, accent: Boolean = false) {
     ) {
         Text(
             text = text,
-            color = if (accent) c.accent else c.textDim,
+            color = if (accent) c.accentHi else c.textDim,
             fontSize = 14.sp,
         )
     }
@@ -284,27 +277,15 @@ fun ActionButton(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val c = PullTheme.colors
-    val bg = when {
-        !enabled -> c.card
-        primary -> c.accent
-        else -> c.surfaceHi
-    }
-    val fg = when {
-        !enabled -> c.textDim
-        primary -> c.onAccent
-        else -> c.text
-    }
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(Dims.RADIUS_SMALL.dp))
-            .background(bg)
-            .then(if (primary || !enabled) Modifier else Modifier.border(1.dp, c.line, RoundedCornerShape(Dims.RADIUS_SMALL.dp)))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text = text, color = fg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    val buttonModifier = modifier.heightIn(min = 48.dp)
+    if (primary) {
+        Button(onClick = onClick, enabled = enabled, modifier = buttonModifier) {
+            Text(text, style = MaterialTheme.typography.labelLarge)
+        }
+    } else {
+        FilledTonalButton(onClick = onClick, enabled = enabled, modifier = buttonModifier) {
+            Text(text, style = MaterialTheme.typography.labelLarge)
+        }
     }
 }
 
@@ -384,7 +365,7 @@ fun SongRow(
             ) {
                 Text(
                     text = track.name,
-                    color = if (playing) c.accent else c.text,
+                        color = if (playing) c.accentHi else c.text,
                     fontSize = ROW_TITLE_SP.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -408,7 +389,7 @@ fun SongRow(
             // `if with_add and int(song.get("id", 0)) > 0`）。本地曲目在 Kotlin 侧是负数 id
             // （`LocalLibrary.ID_BASE = -100_000L`），点「+」也加不进播放队列 —— 原版
             // `AddToQueue.gd:135-138` 会回一句「本地歌曲加不进去」，所以这里干脆不画。
-            if (onAdd != null && track.id > 0L) {
+            if (onAdd != null && track.hasRemoteIdentity) {
                 Spacer(Modifier.width(ROW_GAP_DP.dp))
                 AddToPlaylistButton(onClick = onAdd)
                 // 行内右边距 5.6dp + 这 5.6dp = 11.2dp，对上原版「+」按钮的
@@ -438,8 +419,9 @@ private const val SONG_ROW_SLOP_DP = 10.4f
 @Composable
 fun PlayingBars(color: Color, modifier: Modifier = Modifier, active: Boolean = true) {
     var time by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(active) {
-        if (!active) {
+    val animate = active && !PullTheme.state.reduceMotion
+    LaunchedEffect(animate) {
+        if (!animate) {
             time = 0f
             return@LaunchedEffect
         }
@@ -457,7 +439,7 @@ fun PlayingBars(color: Color, modifier: Modifier = Modifier, active: Boolean = t
         val barWidth = size.width / (bars * 2f - 1f)
         for (i in 0 until bars) {
             val phase = time * 4.2f + i * 1.15f
-            val factor = if (!active) 0.28f else 0.28f + 0.72f * abs(sin(phase))
+            val factor = if (!animate) 0.55f else 0.28f + 0.72f * abs(sin(phase))
             val barHeight = size.height * factor
             drawRect(
                 color = color,
@@ -491,7 +473,7 @@ fun AddToPlaylistButton(onClick: () -> Unit) {
     ) {
         IconAsset(
             name = "add",
-            color = c.accent,
+            color = c.accentHi,
             modifier = Modifier.size((ADD_BUTTON_DP * BUTTON_ICON_RATIO).dp),
         )
     }
@@ -640,145 +622,91 @@ fun PlaylistTile(
     }
 }
 
-/** 设置行最小高（原版 `ProfileScreen.gd:129` `custom_minimum_size = Vector2(0, 132)` ⇒ 132÷2.5 = 52.8dp）。 */
-private const val SETTING_ROW_HEIGHT_DP = 52.8f
-
-/** 设置行内边距（原版 `ProfileScreen.gd:143-145` margin 左右 34 / 上下 20 ⇒ 13.6/8dp）。 */
-private const val SETTING_ROW_PAD_H_DP = 13.6f
-private const val SETTING_ROW_PAD_V_DP = 8f
-
-/** 设置行标题与副标题间距（原版 `ProfileScreen.gd:157` separation 6 ⇒ 2.4dp）。 */
-private const val SETTING_ROW_INFO_GAP_DP = 2.4f
-
-/** 设置行「值 ↔ ›」间距（原版 `ProfileScreen.gd:150` separation 20 ⇒ 8dp）。 */
-private const val SETTING_ROW_SEPARATION_DP = 8f
-
-/**
- * 一行设置。左侧标题 + 副标题，右侧「值（强调色）+ ›」。移植自 `ProfileScreen.gd:127-191` 的 `_make_row`。
- *
- * 原版样式：`card_box(RADIUS_SMALL)`（CARD 填充 + 2px 描边 LINE）作 normal/hover，
- * 按下时换成 `panel_box(SURFACE_HI, RADIUS_SMALL)`（无描边、更亮）；行高 132px，
- * 内边距左右 34 / 上下 20；标题 `FONT_BODY`、副标题 `FONT_META`、值 `FONT_SUB`/ACCENT、
- * 行尾 `›` 用 `FONT_TITLE`/TEXT_DIM（`ProfileScreen.gd:160-189`）。
- *
- * 之前这里被写成「无卡片底、无描边、16dp 内边距、15sp/12sp」的裸行 —— 与原版不一致，
- * 现已按原版逐字恢复。
- */
+/** 使用 Material 3 列表项承载标题、说明、可选值和导航提示。 */
 @Composable
 fun SettingRow(title: String, hint: String, value: String = "", onClick: () -> Unit) {
-    val c = PullTheme.colors
-    val shape = RoundedCornerShape(Dims.RADIUS_SMALL.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = SETTING_ROW_HEIGHT_DP.dp)
-            .clip(shape)
-            .background(c.card)
-            .border(1.dp, c.line, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = SETTING_ROW_PAD_H_DP.dp, vertical = SETTING_ROW_PAD_V_DP.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onClick,
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 1.dp,
     ) {
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(SETTING_ROW_INFO_GAP_DP.dp),
-        ) {
-            Text(text = title, color = c.text, fontSize = Typo.BODY.sp)
-            if (hint.isNotEmpty()) {
-                Text(text = hint, color = c.textDim, fontSize = Typo.META.sp)
-            }
-        }
-        if (value.isNotEmpty()) {
-            Text(text = value, color = c.accent, fontSize = Typo.SUB.sp)
-            Spacer(Modifier.width(SETTING_ROW_SEPARATION_DP.dp))
-        }
-        Text(text = "›", color = c.textDim, fontSize = Typo.TITLE.sp)
+        ListItem(
+            modifier = Modifier.heightIn(min = 64.dp),
+            headlineContent = {
+                Text(text = title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            },
+            supportingContent = if (hint.isNotEmpty()) {
+                { Text(text = hint, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            } else null,
+            trailingContent = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (value.isNotEmpty()) {
+                        Text(
+                            text = value,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleLarge)
+                }
+            },
+        )
     }
 }
 
 /**
- * 滑动开关（自绘，不引 Material 的 `Switch`）。
- *
- * 用户 m05292 项①「所有单项修改的文字开关改滑动开关」。Godot 原版没有滑轨开关
- * 可抄（`AppearanceScreen.gd` 全是 `cycle_*` 文字行），所以这里按本工程既有造型
- * 语言自绘：滑轨是 `Dims.RADIUS_PILL` 胶囊，关闭态用 `track` 令牌（0.12/0.14 透明度的
- * 中性色，和播放页进度条底同一支），开启态用 `accent`；滑块是纯白圆，关闭态缩到
- * 0.86 并让位给滑轨边，开启态用 `onAccent` 描一圈边保证在亮色上看得见。
- *
- * 颜色全部走 [PullTheme] 令牌，不写死色值 —— 深/浅切换与三种面板质感都会自动跟着变。
- * 触摸目标 48×27.2dp（原版 `SubScreen.gd:60-61` 的 120×68px），比原版可点元素最小 40px(=16dp) 大得多，不会点不中。
+ * Project-wide continuous slider wrapper. It keeps Material3's accessibility and
+ * semantics while making the track/thumb colors and touch target match Pull Up.
  */
+@Composable
+fun PullSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null,
+    enabled: Boolean = true,
+) {
+    val c = PullTheme.colors
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.heightIn(min = 48.dp),
+        valueRange = valueRange,
+        steps = steps,
+        onValueChangeFinished = onValueChangeFinished,
+        enabled = enabled,
+        colors = SliderDefaults.colors(
+            thumbColor = c.accent,
+            activeTrackColor = c.accent,
+            inactiveTrackColor = c.track,
+            activeTickColor = c.onAccent,
+            inactiveTickColor = c.textDim,
+            disabledThumbColor = c.textDim,
+            disabledActiveTrackColor = c.track,
+            disabledInactiveTrackColor = c.track,
+        ),
+    )
+}
+
+/** Project-wide switch wrapper backed by the accessible Material 3 control. */
 @Composable
 fun PullSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val c = PullTheme.colors
-    // 关→开 260ms：与原版 Motion.ANIM_VIEW_IN(0.30) 同量级，不抢眼但能看清滑过去。
-    val fraction by animateFloatAsState(
-        targetValue = if (checked) 1f else 0f,
-        animationSpec = tween(260, easing = FastOutSlowInEasing),
-        label = "switch",
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
     )
-    Box(
-        modifier = modifier
-            .size(width = SWITCH_W_DP.dp, height = SWITCH_H_DP.dp)
-            .clip(RoundedCornerShape(Dims.RADIUS_PILL.dp))
-            .background(c.surfaceHi)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = { onCheckedChange(!checked) },
-            )
-            // 图标集没有开关图标，读屏语义靠这里补（与 RoundIconButton 同例）。
-            .semantics { contentDescription = if (checked) "已开启" else "已关闭" }
-            .padding(SWITCH_PAD_DP.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val trackH = size.height
-            val radius = trackH / 2f
-            // 关到底时滑轨仍有这一圈，避免「一块死白」看不出是开关。
-            drawRoundRect(
-                color = if (fraction > 0.5f) c.accent else c.track,
-                cornerRadius = CornerRadius(radius, radius),
-            )
-            // Canvas 已被 .padding(SWITCH_PAD_DP) 内缩过，size 已是「轨道内可用区」，
-            // 所以 knob 直径 = 内区高、travel = 内区宽 - knob，两端留对称 padding。
-            // 之前 knob 错用了 trackH - 2*SWITCH_PAD（在高密度屏上把垂直内缩算重，
-            // 滑块偏小且竖直不居中），这里统一用内区尺寸，方为对称居中。
-            val knob = size.height
-            val travel = size.width - knob
-            val x = travel * fraction
-            drawCircle(
-                color = Color.White,
-                radius = knob / 2f * (0.86f + 0.14f * fraction),
-                center = Offset(x + knob / 2f, trackH / 2f),
-            )
-            if (fraction > 0.5f) {
-                // 亮色滑轨上的白滑块要有一圈对比边，否则边缘糊在 accent 里。
-                drawCircle(
-                    color = c.onAccent.copy(alpha = 0.35f * fraction),
-                    radius = knob / 2f,
-                    center = Offset(x + knob / 2f, trackH / 2f),
-                    style = Stroke(width = 1.dp.toPx()),
-                )
-            }
-        }
-    }
 }
-
-/**
- * 滑动开关滑轨尺寸：照抄原版 `scripts/ui/SubScreen.gd:60-63` 的
- * `SWITCH_W := 120.0` / `SWITCH_H := 68.0` / `SWITCH_KNOB := 56.0` / `SWITCH_PAD := 6.0`
- * （÷2.5 ⇒ 48 × 27.2 / 旋钮 22.4 / 内距 2.4dp）。
- *
- * 早先按 Material 规范写的 52×32／内距 3dp 比原版胖一圈，开关在设置、外观两页显得突出。
- */
-private const val SWITCH_W_DP = 48f
-private const val SWITCH_H_DP = 27.2f
-private const val SWITCH_PAD_DP = 2.4f
 
 /** 分隔线。 */
 @Composable
@@ -839,7 +767,7 @@ fun RoundIconButton(
     val pressScale = rememberPressScale(interaction)
     Box(
         modifier = Modifier
-            .size(size.dp)
+            .size(size.coerceAtLeast(48f).dp)
             .scale(pressScale)
             .clip(androidx.compose.foundation.shape.CircleShape)
             .then(if (filled) Modifier.background(c.surface) else Modifier)

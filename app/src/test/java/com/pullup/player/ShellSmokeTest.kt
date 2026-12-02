@@ -4,10 +4,17 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.unit.dp
 import com.pullup.player.data.PlaylistKind
+import com.pullup.player.data.Preferences
 import com.pullup.player.data.Track
 import com.pullup.player.player.PlaybackController
 import org.junit.Assert.assertEquals
@@ -51,14 +58,17 @@ class ShellSmokeTest {
     @Before
     fun setUp() {
         app = (rule.activity.application as PullUpApp).container
+        app.preferences.setApiProvider(Preferences.API_LEVELS[Preferences.DEFAULT_API].key)
         // 播放会话是**落盘**的（`filesDir/play_session.json`），上一条用例留下的队列会被
         // 壳层的 `restoreSession()` 读回来 —— 那样迷你条上显示的是上一首的歌名而不是
         // 「未在播放」，后面依赖空态的用例就全错位了。每个用例开头清一次队列。
         app.playback.clearQueue()
+        app.playback.setPlayMode(PlaybackController.LIST_LOOP)
         // 每个用例都从干净状态开始，免得互相污染
         app.playlists.lockAll()
         app.favorites.clear()
         app.history.clear()
+        app.searchHistory.clear()
         app.blacklist.clear()
         app.localLibrary.clear()
         app.playlists.userPlaylists().forEach { app.playlists.remove(it.id) }
@@ -163,13 +173,18 @@ class ShellSmokeTest {
     @Test
     fun `首页把该有的块都铺出来了`() {
         assertText("Pull Up")
-        assertText("YOUR SOUND, YOUR SPACE")
-        assertText("今晚，听点什么？")
+        assertText("想听点什么？")
         assertText("搜索歌曲、歌手或专辑")
-        assertText("刷新歌单")
-        assertText("新建歌单")
-        // 底部三个 Tab（搜索不是 Tab）
+        assertText("继续播放")
+        assertText("我的收藏")
+        assertText("我的歌单")
+        val refreshAction = androidx.compose.ui.test.hasText("换一组推荐") or
+            androidx.compose.ui.test.hasText("刷新中…") or androidx.compose.ui.test.hasText("重试刷新")
+        assertTrue("首页缺少刷新操作", rule.onAllNodes(refreshAction).fetchSemanticsNodes().isNotEmpty())
+        assertText("新建歌单 ›")
+        // 底部四个常用 Tab，搜索在任一主页面都可直达。
         assertText("首页")
+        assertText("搜索")
         assertText("音乐库")
         assertText("设置")
         // 迷你条：还没播歌时的兜底文案
@@ -191,18 +206,34 @@ class ShellSmokeTest {
     // ---- Tab 切换 ---------------------------------------------------------
 
     @Test
-    fun `底栏能切到音乐库与设置`() {
+    fun `底栏能直接搜索并切到音乐库与设置`() {
+        clickText("搜索")
+        assertText("找点什么？")
+
         clickText("音乐库")
-        assertText("LIBRARY")
+        assertText("音乐库")
 
         clickText("设置")
-        assertText("SETTINGS")
+        assertText("设置")
         assertText("外观设置")
         assertText("口味偏好")
         assertText("作者主页  ›")
 
         clickText("首页")
-        assertText("今晚，听点什么？")
+        assertText("想听点什么？")
+    }
+
+    @Test
+    fun `搜索输入和历史操作有足够触控区且模式可读屏识别`() {
+        app.searchHistory.remember("lofi")
+        clickText("搜索")
+
+        rule.onNodeWithTag("search-field", useUnmergedTree = true).assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithText("单曲").assertHeightIsAtLeast(48.dp).assertIsSelected()
+        rule.onNodeWithText("专辑").assertHeightIsAtLeast(48.dp).performClick().assertIsSelected()
+        rule.onNodeWithTag("search-clear-all").assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithTag("search-history-lofi").assertHeightIsAtLeast(48.dp)
+        rule.onNodeWithTag("search-history-remove-lofi").assertHeightIsAtLeast(48.dp)
     }
 
     // ---- 搜索 -------------------------------------------------------------
@@ -210,7 +241,7 @@ class ShellSmokeTest {
     @Test
     fun `首页搜索框推入搜索页并能返回`() {
         clickText("搜索歌曲、歌手或专辑")
-        assertText("SEARCH")
+        assertText("找点什么？")
         assertText("找点什么？")
         // 历史为空时原版直接铺空态、不显示「最近搜索」标题
         // （`SearchScreen.gd:348-352` 在 `_history.is_empty()` 时 return）。
@@ -220,7 +251,7 @@ class ShellSmokeTest {
         assertTextContains("输入关键词开始搜索")
 
         pressBack()
-        assertText("今晚，听点什么？")
+        assertText("想听点什么？")
     }
 
     // ---- 播放页 -----------------------------------------------------------
@@ -230,7 +261,7 @@ class ShellSmokeTest {
         clickText("未在播放")
         assertText("正在播放")
         assertText("选择一首歌开始播放")
-        assertText("当前音质：exhigh")
+        assertText("所选音质：exhigh")
         assertText("0:00")
     }
 
@@ -289,13 +320,13 @@ class ShellSmokeTest {
     }
 
     @Test
-    fun `播放页设置面板 音源禁用且标注未实现`() {
+    fun `播放页设置面板 显示可切换的播放 API`() {
         clickText("未在播放")
         clickDesc("播放设置")
         assertText("播放速度")
         assertText("定时关闭")
-        assertText("音源")
-        assertText("该功能暂未实现")
+        assertText("播放接口")
+        assertText("自动（推荐）")
         assertText("变速会同时变调")
         assertText("到点自动停止播放")
         // 循环次数只在「单次播放」模式下才出现（默认是歌单循环）
@@ -312,24 +343,20 @@ class ShellSmokeTest {
         assertText("循环次数")
     }
 
-    /**
-     * 音质菜单必须把**拿不到的档位也列出来并标「未实现」**（用户 m01767 逐字要求
-     * 「如果不能解析那就标记未实现」），而不是藏起来假装没有。
-     */
+    /** 音质菜单只保留当前 API 可用的前三档，无法获取的无损/空间音效/母带不再出现。 */
     @Test
-    fun `音质菜单列出全部档位 拿不到的标未实现`() {
+    fun `音质菜单删除无法获取的档位`() {
         clickText("未在播放")
-        clickText("当前音质：exhigh")
+        clickText("所选音质：exhigh")
 
         assertText("标准")
         // 当前档带 ✓ 前缀
         assertText("✓ exhigh")
-        // 用户点名的六档里，实测服务端只回前三档，其余必须显式标注
-        assertText("无损（未实现）")
-        assertText("Hi-Res（未实现）")
-        assertText("高清环绕声（未实现）")
-        assertText("沉浸环绕声（未实现）")
-        assertText("高清母带（未实现）")
+        assertFalse(hasText("无损（未实现）"))
+        assertFalse(hasText("Hi-Res（未实现）"))
+        assertFalse(hasText("高清环绕声（未实现）"))
+        assertFalse(hasText("沉浸环绕声（未实现）"))
+        assertFalse(hasText("高清母带（未实现）"))
     }
 
     // ---- 歌单 -------------------------------------------------------------
@@ -465,16 +492,18 @@ class ShellSmokeTest {
     // ---- 主题 -------------------------------------------------------------
 
     @Test
-    fun `深浅模式与面板质感切换不崩`() {
-        val before = app.preferences.darkMode()
-        app.preferences.toggleDarkMode()
+    fun `主题配色与动效设置可切换`() {
+        app.preferences.setThemeMode(Preferences.THEME_LIGHT)
         rule.waitForIdle()
-        assertFalse(before == app.preferences.darkMode())
-        app.preferences.toggleDarkMode()
-
-        app.preferences.cyclePanelStyle()
+        assertEquals(Preferences.THEME_LIGHT, app.preferences.themeMode())
+        app.preferences.setThemeMode(Preferences.THEME_SYSTEM)
+        app.preferences.setDynamicColor(false)
+        app.preferences.setColorPalette(Preferences.PALETTE_BLUE)
+        app.preferences.setReduceMotion(true)
+        app.preferences.setReduceMotion(false)
         rule.waitForIdle()
-        assertTrue(app.preferences.panelStyleName() in listOf("亚克力", "云母", "纯色"))
+        assertEquals(Preferences.PALETTE_BLUE, app.preferences.colorPalette())
+        assertTrue(app.preferences.dynamicColor().not())
         app.preferences.cycleMotionScale()
         rule.waitForIdle()
         assertTrue(app.preferences.motionScale() > 0f)
@@ -488,30 +517,36 @@ class ShellSmokeTest {
         clickText("外观设置")
         rule.waitUntil(timeoutMillis = 5_000) { hasText("外观", substring = true) }
         pressBack()
-        assertText("SETTINGS")
+        assertText("设置")
     }
 
     @Test
-    fun `外观页的两项开关是滑动开关 点行即切换`() {
+    fun `外观页主题选择和动态效果开关可以更新偏好`() {
         clickText("设置")
         clickText("外观设置")
         rule.waitUntil(timeoutMillis = 5_000) { hasText("外观", substring = true) }
 
-        // 用户 m05292 项①：深色模式 / 启动动画从「文字值」改成滑动开关。
-        // 开关是自绘 Canvas + semantics，读屏文案只有「已开启 / 已关闭」两档，
-        // 所以两行各点一次 = 各切一次，值必须与点击前相反。
-        val darkBefore = app.preferences.darkMode()
+        val themeBefore = app.preferences.themeMode()
         val bootBefore = app.preferences.bootAnimation()
 
-        // 每行有两个可点节点（整行 + 开关），点整行即可（onClick 与开关同一个 setter）。
-        clickText("深色模式")
-        rule.waitUntil(timeoutMillis = 5_000) { app.preferences.darkMode() != darkBefore }
+        clickText(if (themeBefore == Preferences.THEME_LIGHT) "深色" else "浅色")
+        rule.waitUntil(timeoutMillis = 5_000) { app.preferences.themeMode() != themeBefore }
         clickText("启动动画")
         rule.waitUntil(timeoutMillis = 5_000) { app.preferences.bootAnimation() != bootBefore }
+        clickText("减少动态效果")
+        rule.waitUntil(timeoutMillis = 5_000) { app.preferences.reduceMotion() }
+    }
 
-        // 再点一次回原样：确认是 toggle 而不是一次性开关。
-        clickText("深色模式")
-        rule.waitUntil(timeoutMillis = 5_000) { app.preferences.darkMode() == darkBefore }
+    @Test
+    fun `设置页播放和音质入口会直达对应播放器菜单`() {
+        clickText("设置")
+        clickText("播放接口")
+        rule.waitUntil(timeoutMillis = 5_000) { hasText("播放接口", substring = true) }
+        // First Back closes the player's settings popup; the second closes the player overlay.
+        pressBack()
+        pressBack()
+        clickText("默认音质")
+        rule.waitUntil(timeoutMillis = 5_000) { hasText("标准", substring = true) }
     }
 
     @Test
@@ -526,11 +561,11 @@ class ShellSmokeTest {
     @Test
     fun `返回键先回首页 再按才提示退出`() {
         clickText("设置")
-        assertText("SETTINGS")
+        assertText("设置")
 
         // ① 非首页 → 回首页
         pressBack()
-        assertText("今晚，听点什么？")
+        assertText("想听点什么？")
 
         // ② 已在首页 → 第一次只弹提示，不退出
         pressBack()
@@ -544,7 +579,7 @@ class ShellSmokeTest {
         assertText("正在播放")
 
         pressBack()
-        assertText("今晚，听点什么？")
+        assertText("想听点什么？")
         assertFalse(rule.activity.isFinishing)
     }
 
@@ -556,6 +591,7 @@ class ShellSmokeTest {
         app.history.record(Track(id = 1001L, name = "冒烟加号", artist = "甲", album = "乙"))
         clickText("音乐库")
         rule.waitForIdle()
+        clickText("最近播放")
         assertText("最近播放")
 
         assertTrue("歌曲行右侧应该有「+」", hasDesc("加入播放列表"))
@@ -574,6 +610,8 @@ class ShellSmokeTest {
         app.history.record(Track(id = 1002L, name = "重复加号", artist = "甲", album = "乙"))
         clickText("音乐库")
         rule.waitForIdle()
+        clickText("最近播放")
+        rule.onNodeWithText("重复加号").performScrollTo().assertExists()
 
         clickDescNoIdle("加入播放列表")
         assertEquals(1, app.playback.getQueueSize())

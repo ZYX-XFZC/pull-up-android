@@ -163,6 +163,23 @@ class DataLayerTest {
         assertEquals(listOf(1L, 2L, 3L), ranked.map { it.id })
     }
 
+    @Test
+    fun `口味权重可一键恢复且不影响标签与语种`() {
+        val prefs = Preferences(context)
+        prefs.reset()
+        prefs.setWeight("rhythm", 12)
+        prefs.setWeight("melody", 88)
+        prefs.addTag("city pop")
+        prefs.setLanguageEnabled("ja", false)
+
+        prefs.resetTasteWeights()
+
+        assertEquals(Preferences.KINDS.associateWith { 50 }, prefs.weights())
+        assertTrue(prefs.tags().contains("city pop"))
+        assertFalse(prefs.languageEnabled("ja"))
+        prefs.reset()
+    }
+
     // ---- 收藏 --------------------------------------------------------------
 
     @Test
@@ -505,6 +522,9 @@ class DataLayerTest {
     @Test
     fun `偏好 默认值与档位表`() {
         val prefs = Preferences(context)
+        // Preferences lives in the shared Robolectric Application; clear the previous test's
+        // persisted appearance choices so this test actually verifies the default state.
+        prefs.reset()
         assertEquals(3, Preferences.KINDS.size)
         assertEquals(50, Preferences.DEFAULT_WEIGHT)
         // 默认档是 exhigh（320k），对应旧表里的「极高」位置。
@@ -512,8 +532,8 @@ class DataLayerTest {
         assertEquals(320_000, Preferences.QUALITY_LEVELS[Preferences.DEFAULT_QUALITY].second)
         assertEquals(listOf("zh", "en", "ja", "ko"), Preferences.LANGUAGE_CODES)
         assertNotNull(prefs.sourceServer())
-        // 逐字对齐原版 `scripts/Preferences.gd:291` / `:347`（用户 m02624：重构不改行为）。
-        assertTrue(prefs.darkModeLabel() == "已开启" || prefs.darkModeLabel() == "已关闭")
+        assertEquals(Preferences.THEME_SYSTEM, prefs.themeMode())
+        assertEquals("跟随系统", prefs.darkModeLabel())
         assertTrue(prefs.bootAnimationLabel() == "开" || prefs.bootAnimationLabel() == "关")
     }
 
@@ -579,10 +599,18 @@ class DataLayerTest {
     @Test
     fun `偏好 身份码往返`() {
         val prefs = Preferences(context)
+        prefs.setThemeMode(Preferences.THEME_LIGHT)
+        prefs.setDynamicColor(false)
+        prefs.setColorPalette(Preferences.PALETTE_ROSE)
+        prefs.setReduceMotion(true)
         val code = prefs.exportCode()
         // 前缀是 "PU1-"，与 Godot 版一致（此处不引私有常量，直接对字面量断言）
         assertTrue(code.startsWith("PU1-"))
         assertEquals("", prefs.importCode(code))          // 空串＝导入成功
+        assertEquals(Preferences.THEME_LIGHT, prefs.themeMode())
+        assertFalse(prefs.dynamicColor())
+        assertEquals(Preferences.PALETTE_ROSE, prefs.colorPalette())
+        assertTrue(prefs.reduceMotion())
         assertTrue(prefs.importCode("NOPE-123").isNotEmpty())
         assertTrue(prefs.importCode("PU1-@@@@").isNotEmpty())
     }

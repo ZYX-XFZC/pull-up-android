@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.net.URI
 
 plugins {
     id("com.android.application")
@@ -6,7 +7,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// 签名信息放 keystore/keystore.properties（自用项目，随仓库走）。
+// 签名信息只放在本地 keystore/keystore.properties，不提交到仓库。
+// 仓库提供 keystore/keystore.properties.example 作为配置模板。
 // 文件缺失时 release 仍然能编，只是产出未签名包 —— 不因为签名把整个构建卡死。
 // 注意：这里必须走 import，写 `java.util.Properties()` 会被 Gradle Kotlin DSL 里的
 // `java` 扩展（JavaPluginExtension）拦截，报 Unresolved reference: util。
@@ -15,6 +17,48 @@ val keystoreFile = rootProject.file("keystore/keystore.properties")
 if (keystoreFile.exists()) {
     keystoreFile.inputStream().use { stream -> keystoreProps.load(stream) }
 }
+
+// A self-hosted MeTing search endpoint can be selected per build without
+// redirecting playlist, lyric, or playback requests. Example:
+// ./gradlew assembleDebug -PmetingSearchApiBaseUrl=https://music.example.com/meting/
+val metingSearchApiBaseUrl = providers.gradleProperty("metingSearchApiBaseUrl")
+    .orElse(providers.environmentVariable("METING_SEARCH_API_BASE_URL"))
+    .getOrElse("https://api.qijieya.cn/meting/")
+    .trim()
+    .trimEnd('/')
+    .plus("/")
+val metingSearchApiUri = URI(metingSearchApiBaseUrl)
+require(
+    metingSearchApiUri.scheme?.equals("https", ignoreCase = true) == true &&
+        !metingSearchApiUri.host.isNullOrBlank() &&
+        metingSearchApiUri.rawUserInfo == null &&
+        metingSearchApiUri.rawQuery == null &&
+        metingSearchApiUri.rawFragment == null,
+) {
+    "metingSearchApiBaseUrl must be an HTTPS base URL without user info, query, or fragment"
+}
+val metingSearchApiBaseUrlBuildConfig = "\"${metingSearchApiBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+
+// QQ music API is deliberately configurable.  The app ships with no hidden
+// credential and can point at the user's own allow-listed Linux gateway.
+// Keep the default disabled until a tested backend is deployed.
+val qqMusicApiBaseUrl = providers.gradleProperty("qqMusicApiBaseUrl")
+    .orElse(providers.environmentVariable("QQ_MUSIC_API_BASE_URL"))
+    .getOrElse("")
+    .trim()
+    .trimEnd('/')
+    .let { if (it.isBlank()) "" else "$it/" }
+if (qqMusicApiBaseUrl.isNotBlank()) {
+    val qqMusicApiUri = URI(qqMusicApiBaseUrl)
+    require(
+        qqMusicApiUri.scheme?.equals("https", ignoreCase = true) == true &&
+            !qqMusicApiUri.host.isNullOrBlank() &&
+            qqMusicApiUri.rawUserInfo == null &&
+            qqMusicApiUri.rawQuery == null &&
+            qqMusicApiUri.rawFragment == null,
+    ) { "qqMusicApiBaseUrl must be an HTTPS base URL without user info, query, or fragment" }
+}
+val qqMusicApiBaseUrlBuildConfig = "\"${qqMusicApiBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
 android {
     namespace = "com.pullup.player"
@@ -30,6 +74,8 @@ android {
         versionCode = 1
         versionName = "1.0"
         vectorDrawables { useSupportLibrary = true }
+        buildConfigField("String", "METING_SEARCH_API_BASE_URL", metingSearchApiBaseUrlBuildConfig)
+        buildConfigField("String", "QQ_MUSIC_API_BASE_URL", qqMusicApiBaseUrlBuildConfig)
     }
 
     signingConfigs {
@@ -46,8 +92,7 @@ android {
     buildTypes {
         release {
             // R8 + 资源收缩（用户 m02617 明确批准：「开 R8（isMinifyEnabled + isShrinkResources），
-            // 装机验证交给你」）。体积根因曾是 material-icons-extended（已整个移除，图标改走
-            // 原版 PNG 图标集），现在 R8 仍负责剔掉 Compose/Media3 里没走到的分支。
+            // 装机验证交给你」）。界面使用精选 Material Symbols VectorDrawable，不依赖完整图标库。
             // keep 规则在 proguard-rules.pro，其中 media3-session 必须手工补（该 AAR 不自带规则）。
             isMinifyEnabled = true
             isShrinkResources = true
@@ -72,6 +117,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {
@@ -94,9 +140,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    // material-icons-extended 已移除：界面图标全部走原版 PNG 图标集
-    // （res/drawable-nodpi/*.png + ui/components/IconSet.kt 的 IconAsset），
-    // 不再引用任何 Icons.Rounded.*。留着它只会往 R8 输入里灌几千个用不到的图标。
+    // UI icons are a selected set of official Material Symbols Rounded VectorDrawables.
     implementation("androidx.compose.foundation:foundation")
 
     implementation("androidx.core:core-ktx:1.15.0")

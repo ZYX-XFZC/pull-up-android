@@ -1,0 +1,70 @@
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log off;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name music-api.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location = /meting {
+        return 308 https://$host/meting/;
+    }
+
+    location = /meting/ {
+        return 308 https://$host$request_uri;
+    }
+
+    location / {
+        return 404;
+    }
+}
+
+server {
+    listen 443 ssl http2 default_server;
+    server_name _;
+    ssl_certificate     /etc/letsencrypt/live/music-api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music-api.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 444;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name music-api.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/music-api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music-api.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:meting_tls:10m;
+    ssl_session_timeout 1d;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    location = /meting {
+        return 308 https://$host/meting/;
+    }
+
+    location = /meting/ {
+        limit_req zone=meting_search burst=10 nodelay;
+        limit_req_status 429;
+        access_log off;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /opt/meting-search/index.php;
+        fastcgi_param HTTPS $https if_not_empty;
+        fastcgi_pass unix:/run/php/meting-search.sock;
+        fastcgi_connect_timeout 2s;
+        fastcgi_read_timeout 15s;
+    }
+
+    location / {
+        return 404;
+    }
+}

@@ -12,8 +12,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,6 +28,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pullup.player.data.TextGuard
+import com.pullup.player.data.Preferences
+import com.pullup.player.ui.LocalApp
 import com.pullup.player.ui.LocalShell
 import com.pullup.player.ui.components.HairLine
 import com.pullup.player.ui.components.SectionHeader
@@ -36,9 +45,9 @@ private const val APP_VERSION = "1.0"
 /** 作者主页（原版 ProfileScreen.gd 里的 AUTHOR_HOMEPAGE，逐字照抄）。 */
 private const val AUTHOR_HOMEPAGE = "https://space.bilibili.com/1204762748"
 
-/** `Content` 上边距 72px（`ProfileScreen.gd:56`）⇒ 29dp；左右走 `Dims.PAD_SCREEN`，
+/** 设置页标题与内容区的顶部留白。左右走 `Dims.PAD_SCREEN`，
  *  下边距原版是 −366px（给迷你条 + 底栏让位），Kotlin 侧由外壳承担（`PullUpRoot.kt:189-200`）。 */
-private const val CONTENT_TOP_DP = 29
+private const val CONTENT_TOP_DP = 34
 
 /** `Content` 间距 22px（`ProfileScreen.gd:58`）⇒ 9dp。 */
 private const val CONTENT_GAP_DP = 9
@@ -70,22 +79,18 @@ private const val AUTHOR_HOME_PAD_H_DP = 0f
 /**
  * 设置页（Tab 页，`page = 3`）。移植自 Godot 版 `scripts/ui/ProfileScreen.gd`。
  *
- * **结构逐字对齐原版 `ProfileScreen.gd:50-103`**：eyebrow `SETTINGS` → 标题 `设置` →
- * `Scroll`（`Sections`，间距 30px）→ `个性化` 段（`各自独立成页，点进去细调`）下挂
- * **两行**（外观设置 / 口味偏好）→ `关于` 段（关于卡片）。原版这里**只有这两段**，
- * 音频类设置（音源 / 倍速 / 定时 / 循环 / 单次次数）在 `ProfileScreen.gd:83-85` 的注释里
- * 明确写了**已搬去播放页右上角「更多」面板**（Kotlin 对应 `PlayerPage.kt` 的播放设置弹层），
- * 所以本页不就地放任何播放开关 —— 移植时自己加的那一段（播放与外观）已按用户要求删掉。
- *
- * 版式也照原版：页头（eyebrow + 标题）**不随内容滚动**，`ScrollContainer` 只包住
- * `Sections`（`ProfileScreen.gd:70-81`），与 `LibraryScreen.kt` 同一口径。
- *
- * 免责声明照样过 `TextGuard.mask`：这条不是装饰，是原版的硬要求。
+ * 设置入口按日常使用分为个性化、在线音乐、高级播放与关于；页面保持单列滚动，
+ * 让常用的主题、偏好和音乐来源容易找到，接口与音质留在高级播放组。
+ * 免责声明仍通过 `TextGuard.mask` 后显示。
  */
 @Composable
 fun ProfileScreen() {
     val shell = LocalShell.current
+    val app = LocalApp.current
+    val prefs = app.preferences
     val c = PullTheme.colors
+    val rev = rememberPreferencesRevision(prefs)
+    var platformDialogOpen by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -93,7 +98,6 @@ fun ProfileScreen() {
             .padding(start = Dims.PAD_SCREEN.dp, end = Dims.PAD_SCREEN.dp, top = CONTENT_TOP_DP.dp),
         verticalArrangement = Arrangement.spacedBy(CONTENT_GAP_DP.dp),
     ) {
-        Text(text = "SETTINGS", color = c.textDim, fontSize = Typo.EYEBROW.sp)
         Text(
             text = "设置",
             color = c.text,
@@ -109,25 +113,91 @@ fun ProfileScreen() {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(SECTION_GAP_DP.dp),
         ) {
-            // ---- 个性化（原版 `ProfileScreen.gd:87-99`，恰好两行）------------
-            SectionHeader("个性化", "各自独立成页，点进去细调")
+            SectionHeader("个性化", "主题与推荐偏好")
             Column(verticalArrangement = Arrangement.spacedBy(GROUP_GAP_DP.dp)) {
                 SettingRow(
                     title = "外观设置",
-                    hint = "封面 / 背景 / 恢复默认 / 动效速度",
+                    hint = "主题颜色、动画、封面与背景",
                     onClick = { shell.openAppearance() },
                 )
                 SettingRow(
                     title = "口味偏好",
-                    hint = "节奏感 / 旋律性 / 人声 · 偏好身份码",
+                    hint = "调整推荐倾向、标签和语言偏好",
                     onClick = { shell.openTaste() },
                 )
             }
+
+            SectionHeader("高级播放", "播放接口与默认音质")
+            Column(verticalArrangement = Arrangement.spacedBy(GROUP_GAP_DP.dp)) {
+                SettingRow(
+                    title = "播放接口",
+                    hint = "选择在线播放时使用的接口",
+                    value = remember(rev) { prefs.apiProviderLabel() },
+                    onClick = { shell.openPlaybackSettings() },
+                )
+                SettingRow(
+                    title = "默认音质",
+                    hint = "可选音质会随播放接口变化",
+                    value = remember(rev) { prefs.bitrateLabel() },
+                    onClick = { shell.openPlaybackSettings(openQuality = true) },
+                )
+            }
+
+            SectionHeader("在线音乐", "选择搜索和播放时使用的平台")
+            SettingRow(
+                title = "在线音乐源",
+                hint = "切换后，新搜索和新加入的歌曲会使用此平台",
+                value = remember(rev) { prefs.onlinePlatformLabel() },
+                onClick = { platformDialogOpen = true },
+            )
 
             // ---- 关于 ----------------------------------------------------------
             SectionHeader("关于")
             AboutCard()
         }
+    }
+
+    if (platformDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { platformDialogOpen = false },
+            shape = pullShape(Dims.RADIUS),
+            containerColor = c.bg,
+            titleContentColor = c.text,
+            textContentColor = c.textDim,
+            title = { Text("在线音乐源", color = c.text) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Preferences.ONLINE_PLATFORM_LEVELS.forEach { (label, key) ->
+                        val selected = prefs.onlinePlatformKey() == key
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(pullShape(Dims.RADIUS_SMALL))
+                                .clickable {
+                                    prefs.setOnlinePlatform(key)
+                                    platformDialogOpen = false
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = {
+                                    prefs.setOnlinePlatform(key)
+                                    platformDialogOpen = false
+                                },
+                            )
+                            Text(label, color = c.text, fontSize = Typo.BODY.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { platformDialogOpen = false }) {
+                    Text("完成", color = c.accentHi)
+                }
+            },
+        )
     }
 }
 
