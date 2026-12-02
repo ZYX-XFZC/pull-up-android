@@ -71,8 +71,8 @@ android {
         applicationId = "com.pullup.player.test"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
         vectorDrawables { useSupportLibrary = true }
         buildConfigField("String", "METING_SEARCH_API_BASE_URL", metingSearchApiBaseUrlBuildConfig)
         buildConfigField("String", "QQ_MUSIC_API_BASE_URL", qqMusicApiBaseUrlBuildConfig)

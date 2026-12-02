@@ -2,6 +2,8 @@
 
 一款由 AI 辅助开发的轻量 Android 音乐播放器；播放与搜索由配置的音乐 API 提供，可选择使用自建 MeTing 搜索网关。
 
+当前测试发行版：**1.1.0**（`versionCode 2`，包名 `com.pullup.player.test`）。
+
 > 原为 Godot 4.7 概念版（Pulse），现 100% 重构为原生 Android 工程：Kotlin + Jetpack Compose + Media3，零 XML 布局、零 Godot 依赖。APK 约 12.8 MB（R8 压缩 + v2 签名）。
 
 ## 功能特性
